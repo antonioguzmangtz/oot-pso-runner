@@ -1,0 +1,657 @@
+
+name: KWS L10.5 Full iOS Build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 360
+
+    env:
+      PRIVATE_REPO: antonioguzmangtz/metal-test
+      INPUT_TAG: oot-pso-inputs-v1
+      OUTPUT_TAG: oot-kws-l10.5-g18p-v1
+      EXPECTED_NUP_BYTES: "25622267860"
+      EXPECTED_NUP_SHA256: "85B08E81A2A08612F88DE1063C8581FE088F7554303AA1FF207972D729B5916F"
+
+    steps:
+
+      # ==================================================
+      # 1. RECUPERAR ESPACIO Y SELECCIONAR XCODE 27.2
+      # ==================================================
+
+      - name: Clean runner and select Xcode 27.2
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          XCODE="/Applications/Xcode_27.2.app/Contents/Developer"
+
+          if [ ! -d "$XCODE" ]; then
+            echo "ERROR: Xcode 27.2 not found"
+            exit 1
+          fi
+
+          sudo xcode-select --switch "$XCODE"
+          echo "DEVELOPER_DIR=$XCODE" >> "$GITHUB_ENV"
+
+          # Unused software on this iOS-only runner.
+          rm -rf "$HOME/Library/Android"
+          rm -rf "$HOME/.dotnet"
+          rm -rf "$HOME/.rustup"
+
+          sudo rm -rf \
+            "/Applications/Xcode_27.1.app" \
+            "/Applications/Xcode_27.app"
+
+          rm -rf \
+            "$HOME/hostedtoolcache/CodeQL" \
+            "$HOME/hostedtoolcache/Java_Temurin-Hotspot_jdk" \
+            "$HOME/hostedtoolcache/go" \
+            "$HOME/hostedtoolcache/Ruby"
+
+          export DEVELOPER_DIR="$XCODE"
+
+          echo "===== XCODE ====="
+          xcodebuild -version
+
+          echo ""
+          echo "===== IOS SDK ====="
+          xcrun --sdk iphoneos --show-sdk-version
+
+          echo ""
+          echo "===== METAL ====="
+          xcrun --find metal
+          xcrun --find metal-tt
+
+          echo ""
+          echo "===== FREE SPACE ====="
+          df -h /System/Volumes/Data
+
+      # ==================================================
+      # 2. PYTHON
+      # ==================================================
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      # ==================================================
+      # 3. PREPARE PATHS
+      # ==================================================
+
+      - name: Prepare folders
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "INPUT_DIR=$RUNNER_TEMP/oot-nup-input" >> "$GITHUB_ENV"
+          echo "NUP_PATH=$RUNNER_TEMP/oot-nup-input/OcarinaOfTime-v131072.nup" >> "$GITHUB_ENV"
+
+          echo "SOURCE_DIR=$RUNNER_TEMP/kid-with-sword-remake" >> "$GITHUB_ENV"
+          echo "WORK_DIR=$RUNNER_TEMP/kws-work" >> "$GITHUB_ENV"
+          echo "OUT_DIR=$RUNNER_TEMP/kws-output" >> "$GITHUB_ENV"
+          echo "ENV_FILE=$RUNNER_TEMP/kws-env.txt" >> "$GITHUB_ENV"
+
+          mkdir -p \
+            "$RUNNER_TEMP/oot-nup-input" \
+            "$RUNNER_TEMP/kid-with-sword-remake" \
+            "$RUNNER_TEMP/kws-work" \
+            "$RUNNER_TEMP/kws-output"
+
+      # ==================================================
+      # 4. DOWNLOAD NUP FROM PRIVATE RELEASE
+      # ==================================================
+
+      - name: Download private NUP parts
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.METAL_TEST_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          gh release download "$INPUT_TAG" \
+            --repo "$PRIVATE_REPO" \
+            --pattern "oot-nup-v131072.part*" \
+            --pattern "oot-nup-v131072-manifest.json" \
+            --dir "$INPUT_DIR"
+
+          echo "===== DOWNLOADED PARTS ====="
+          ls -lh "$INPUT_DIR"
+
+      # ==================================================
+      # 5. RECONSTRUCT AND VERIFY ORIGINAL NUP
+      # ==================================================
+
+      - name: Reconstruct and verify NUP
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          folder = Path(os.environ["INPUT_DIR"])
+
+          manifest_path = folder / "oot-nup-v131072-manifest.json"
+          output = Path(os.environ["NUP_PATH"])
+
+          manifest = json.loads(
+              manifest_path.read_text(encoding="utf-8-sig")
+          )
+
+          expected_size = int(os.environ["EXPECTED_NUP_BYTES"])
+          expected_hash = os.environ["EXPECTED_NUP_SHA256"].upper()
+
+          if int(manifest["total_bytes"]) != expected_size:
+              raise SystemExit("Manifest size does not match expected NUP size")
+
+          if manifest["sha256"].upper() != expected_hash:
+              raise SystemExit("Manifest SHA256 does not match expected NUP")
+
+          parts = manifest["parts"]
+
+          if len(parts) != 15:
+              raise SystemExit(f"Expected 15 parts, found {len(parts)}")
+
+          full_hash = hashlib.sha256()
+          total = 0
+
+          print("===== RECONSTRUCTING NUP =====")
+
+          with output.open("wb") as destination:
+
+              for item in parts:
+
+                  name = item.get("Name", item.get("name"))
+                  size = int(item.get("Size", item.get("size")))
+
+                  if Path(name).name != name:
+                      raise SystemExit(f"Invalid part name: {name}")
+
+                  source = folder / name
+
+                  if not source.is_file():
+                      raise SystemExit(f"Missing part: {name}")
+
+                  if source.stat().st_size != size:
+                      raise SystemExit(f"Incorrect size: {name}")
+
+                  with source.open("rb") as part:
+                      while True:
+                          block = part.read(16 * 1024 * 1024)
+                          if not block:
+                              break
+
+                          destination.write(block)
+                          full_hash.update(block)
+                          total += len(block)
+
+                  print(f"VERIFIED PART: {name}")
+
+          actual_hash = full_hash.hexdigest().upper()
+
+          print(f"TOTAL BYTES: {total}")
+          print(f"SHA256: {actual_hash}")
+
+          if total != expected_size:
+              raise SystemExit("Reconstructed NUP has incorrect size")
+
+          if actual_hash != expected_hash:
+              raise SystemExit("NUP SHA256 verification failed")
+
+          # The original NUP is now safe.
+          # Delete downloaded fragments to recover disk space.
+          for item in parts:
+              name = item.get("Name", item.get("name"))
+              (folder / name).unlink()
+
+          print("NUP_RECONSTRUCTION_SUCCESS")
+          print("NUP_SHA256_VERIFIED")
+          print("NUP_PARTS_REMOVED")
+          PY
+
+          echo ""
+          echo "===== DISK AFTER NUP RECONSTRUCTION ====="
+          df -h /System/Volumes/Data
+
+      # ==================================================
+      # 6. CLONE OFFICIAL KID WITH SWORD REMAKE L
+      # ==================================================
+
+      - name: Download official Kid with Sword Remake
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git clone \
+            --depth 1 \
+            --single-branch \
+            --branch L \
+            https://github.com/cheemu21/kid-with-sword-remake.git \
+            "$SOURCE_DIR"
+
+          echo "===== SOURCE VERSION ====="
+
+          git -C "$SOURCE_DIR" log -1 --oneline
+
+          grep -q '^## Latest: L10.5$' "$SOURCE_DIR/README.md"
+
+          test -f "$SOURCE_DIR/dm/games/0400486024DEC000/game.tsv"
+
+          grep -F $'build\tv131072\t' \
+            "$SOURCE_DIR/dm/games/0400486024DEC000/game.tsv"
+
+          echo "OFFICIAL_L10_5_PROFILE_VERIFIED"
+
+      # ==================================================
+      # 7. INSTALL MAC BUILD DEPENDENCIES
+      # ==================================================
+
+      - name: Install Homebrew dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          export PATH="/opt/homebrew/bin:/opt/homebrew/sbin:$PATH"
+          export HOMEBREW_NO_AUTO_UPDATE=1
+
+          brew install xcodegen zstd glslang
+
+          echo "===== DEPENDENCIES ====="
+          xcodegen --version
+          zstd --version
+          glslangValidator --version
+
+          echo ""
+          echo "===== METAL 27.2 ====="
+
+          export DEVELOPER_DIR="/Applications/Xcode_27.2.app/Contents/Developer"
+
+          xcrun --find metal
+          xcrun --find metal-tt
+
+      - name: Install Python dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          VENV="$RUNNER_TEMP/kws-venv"
+
+          python -m venv "$VENV"
+
+          "$VENV/bin/python" -m pip install \
+            --disable-pip-version-check \
+            --no-cache-dir \
+            lz4 \
+            "capstone>=5,<6" \
+            fonttools \
+            nsz \
+            zbic \
+            'backports.zstd; python_version < "3.14"'
+
+          echo "KWS_PYTHON=$VENV/bin/python" >> "$GITHUB_ENV"
+
+          "$VENV/bin/python" --version
+
+      # ==================================================
+      # 8. VERIFY AVAILABLE STORAGE
+      # ==================================================
+
+      - name: Check build capacity
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          df -h /System/Volumes/Data
+
+          python - <<'PY'
+          import os
+          import shutil
+
+          free = shutil.disk_usage(os.environ["WORK_DIR"]).free / 2**30
+
+          print(f"FREE_GIB_BEFORE_BUILD: {free:.2f}")
+
+          # Stop rather than begin a large build without reasonable
+          # working room. The constructor performs its own check too.
+          if free < 40:
+              raise SystemExit(
+                  "Insufficient working space after NUP reconstruction"
+              )
+          PY
+
+          echo "BUILD_CAPACITY_CHECK_PASSED"
+
+      # ==================================================
+      # 9. OFFICIAL BUILD SETTINGS
+      # ==================================================
+
+      - name: Write official L10.5 iPhone settings
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cat > "$ENV_FILE" <<'EOF'
+          DM_UPSCALER=metalfx
+          DM_FPS_HOLD=off
+          DM_THERMAL_CAP=0
+          DM_QOS_MAP=1
+          DM_QOS_EDGES=45,59
+          DM_NVN_GPUPROF=every:600
+          DM_BOOTPROF=1
+          DM_GUEST_FILE=1
+          DM_NVN_TEX_MIP_LEVELS=2
+          DM_FRAMEGEN_SCALE=0.5
+          DM_NVN_PASS_SPLIT=0
+          DM_NVN_ANISO_MAX=4
+          EOF
+
+          cat "$ENV_FILE"
+
+      # ==================================================
+      # 10. BUILD COMPLETE IPA
+      # ==================================================
+
+      - name: Build Kid with Sword Remake L10.5 for iPhone 17 Pro
+        shell: bash
+        timeout-minutes: 300
+        run: |
+          set -euo pipefail
+
+          export DEVELOPER_DIR="/Applications/Xcode_27.2.app/Contents/Developer"
+
+          # Limit parallel workers to reduce RAM and temporary disk pressure.
+          export J=2
+          export PYTHONUNBUFFERED=1
+
+          echo "===== BUILD INPUT ====="
+          echo "$NUP_PATH"
+
+          echo ""
+          echo "===== BUILD CONFIGURATION ====="
+          echo "Fork: L10.5"
+          echo "Xcode: 27.2"
+          echo "Platform: iOS"
+          echo "Game version: v131072"
+          echo "GPU: G18P (A19 / A19 Pro)"
+          echo "RomFS: separate"
+
+          "$KWS_PYTHON" \
+            "$SOURCE_DIR/scripts/build_ipa_from_nsp.py" \
+            "$NUP_PATH" \
+            --title-id 0400486024DEC000 \
+            --package v131072 \
+            --platform ios \
+            --romfs separate \
+            --keep-extracted \
+            --gpu g18p \
+            --env-file "$ENV_FILE" \
+            --work-dir "$WORK_DIR" \
+            --out "$OUT_DIR/ZeldaOcarinaOfTime-L10.5-G18P.ipa" \
+            --progress lines
+
+          echo "OFFICIAL_KWS_L10_5_BUILD_COMPLETED"
+
+      # ==================================================
+      # 11. VERIFY IPA AND ROMFS
+      # ==================================================
+
+      - name: Verify final IPA and game data
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          IPA="$OUT_DIR/ZeldaOcarinaOfTime-L10.5-G18P.ipa"
+          ROMFS="$WORK_DIR/extract/v131072/RomFS.img"
+
+          test -s "$IPA"
+          test -s "$ROMFS"
+
+          echo "===== IPA ====="
+          ls -lh "$IPA"
+
+          echo ""
+          echo "===== ROMFS ====="
+          ls -lh "$ROMFS"
+
+          "$KWS_PYTHON" - "$IPA" <<'PY'
+          import sys
+          import zipfile
+
+          ipa = sys.argv[1]
+
+          with zipfile.ZipFile(ipa) as z:
+              names = z.namelist()
+
+          app = any(
+              n.startswith("Payload/") and n.endswith(".app/Info.plist")
+              for n in names
+          )
+
+          metal = any(
+              "/msl/" in n and n.endswith(".img")
+              for n in names
+          )
+
+          pso = [
+              n for n in names
+              if "/pso/" in n and n.endswith("applegpu_g18p.mtl4a")
+          ]
+
+          print("APP_BUNDLE:", app)
+          print("IOS_METAL_LIBRARY:", metal)
+          print("G18P_PIPELINE_ARCHIVE:", pso)
+
+          if not app or not metal or not pso:
+              raise SystemExit("IPA validation failed")
+
+          print("IPA_CONTENTS_VERIFIED")
+          PY
+
+          echo ""
+          echo "IPA_PATH=$IPA" >> "$GITHUB_ENV"
+          echo "ROMFS_PATH=$ROMFS" >> "$GITHUB_ENV"
+
+          # NUP is no longer needed; preserve the extracted RomFS.
+          rm -f "$NUP_PATH"
+
+          echo ""
+          echo "===== SPACE AFTER BUILD ====="
+          df -h /System/Volumes/Data
+
+          echo "FINAL_IPA_AND_ROMFS_VERIFIED"
+
+      # ==================================================
+      # 12. CREATE PRIVATE OUTPUT RELEASE
+      # ==================================================
+
+      - name: Upload IPA and RomFS to private release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.METAL_TEST_TOKEN }}
+        timeout-minutes: 55
+        run: |
+          set -euo pipefail
+
+          if ! gh release view "$OUTPUT_TAG" \
+            --repo "$PRIVATE_REPO" >/dev/null 2>&1
+          then
+            gh release create "$OUTPUT_TAG" \
+              --repo "$PRIVATE_REPO" \
+              --title "Kid with Sword Remake L10.5 - iPhone G18P" \
+              --notes "Private iOS build generated with Xcode 27.2. RomFS is separate and must be transferred to the installed app."
+          fi
+
+          "$KWS_PYTHON" - <<'PY'
+          import hashlib
+          import json
+          import os
+          import subprocess
+          from pathlib import Path
+
+          repo = os.environ["PRIVATE_REPO"]
+          tag = os.environ["OUTPUT_TAG"]
+
+          ipa = Path(os.environ["IPA_PATH"])
+          romfs = Path(os.environ["ROMFS_PATH"])
+
+          out = Path(os.environ["OUT_DIR"])
+          temp = out / "release-upload-parts"
+          temp.mkdir(parents=True, exist_ok=True)
+
+          CHUNK = 1_800_000_000
+
+          def upload_file(source, prefix, manifest_name):
+              source = Path(source)
+              total_size = source.stat().st_size
+
+              full_hash = hashlib.sha256()
+              parts = []
+
+              print(f"Preparing {source.name}: {total_size} bytes")
+
+              with source.open("rb") as inp:
+
+                  if total_size <= CHUNK:
+                      digest = hashlib.sha256()
+
+                      while True:
+                          block = inp.read(16 * 1024 * 1024)
+                          if not block:
+                              break
+                          digest.update(block)
+
+                      full_hash_value = digest.hexdigest().upper()
+
+                      subprocess.run(
+                          [
+                              "gh", "release", "upload", tag,
+                              str(source), "--repo", repo, "--clobber"
+                          ],
+                          check=True
+                      )
+
+                      parts.append({
+                          "name": source.name,
+                          "size": total_size,
+                          "sha256": full_hash_value
+                      })
+
+                  else:
+                      index = 0
+
+                      while True:
+                          data = inp.read(CHUNK)
+                          if not data:
+                              break
+
+                          full_hash.update(data)
+                          part_hash = hashlib.sha256(data).hexdigest().upper()
+
+                          name = f"{prefix}.part{index:03d}"
+                          part_path = temp / name
+
+                          part_path.write_bytes(data)
+
+                          print(f"Uploading {name}: {len(data)} bytes")
+
+                          subprocess.run(
+                              [
+                                  "gh", "release", "upload", tag,
+                                  str(part_path), "--repo", repo, "--clobber"
+                              ],
+                              check=True
+                          )
+
+                          part_path.unlink()
+
+                          parts.append({
+                              "name": name,
+                              "size": len(data),
+                              "sha256": part_hash
+                          })
+
+                          index += 1
+
+                      full_hash_value = full_hash.hexdigest().upper()
+
+              manifest = {
+                  "original_name": source.name,
+                  "total_bytes": total_size,
+                  "sha256": full_hash_value,
+                  "chunk_size_bytes": CHUNK,
+                  "parts": parts
+              }
+
+              manifest_path = out / manifest_name
+
+              manifest_path.write_text(
+                  json.dumps(manifest, indent=2) + "\n",
+                  encoding="utf-8"
+              )
+
+              subprocess.run(
+                  [
+                      "gh", "release", "upload", tag,
+                      str(manifest_path), "--repo", repo, "--clobber"
+                  ],
+                  check=True
+              )
+
+              print(f"UPLOAD_COMPLETE: {source.name}")
+              print(f"SHA256: {full_hash_value}")
+              print(f"PARTS: {len(parts)}")
+
+          upload_file(
+              ipa,
+              "kws-l10.5-g18p-ipa",
+              "kws-l10.5-g18p-ipa-manifest.json"
+          )
+
+          upload_file(
+              romfs,
+              "kws-l10.5-romfs-v131072",
+              "kws-l10.5-romfs-v131072-manifest.json"
+          )
+
+          print("PRIVATE_IPA_AND_ROMFS_UPLOAD_SUCCESS")
+          PY
+
+          echo ""
+          gh release view "$OUTPUT_TAG" --repo "$PRIVATE_REPO"
+
+      # ==================================================
+      # 13. DIAGNOSTICS IF THE BUILD FAILS
+      # ==================================================
+
+      - name: Show disk usage on failure
+        if: failure()
+        shell: bash
+        run: |
+          echo "===== DISK AFTER FAILURE ====="
+          df -h /System/Volumes/Data
+
+          echo ""
+          echo "===== WORK DIRECTORY ====="
+          du -hd 2 "$RUNNER_TEMP/kws-work" 2>/dev/null |
+            sort -h | tail -30 || true
+
+      - name: Upload build logs if the job fails
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kws-l10.5-build-logs
+          path: |
+            ${{ runner.temp }}/kws-work/logs/
+          if-no-files-found: ignore
+          retention-days: 7
