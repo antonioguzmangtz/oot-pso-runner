@@ -62,6 +62,10 @@ jobs:
           src = Path(os.environ["INPUT"]) / "oot-pso-code-profile.zip"
           dest = Path(os.environ["BUNDLE"]).resolve()
 
+          entries = []
+          inferred_dirs = set()
+          explicit_dirs = set()
+
           with zipfile.ZipFile(src) as z:
               for item in z.infolist():
                   name = item.filename.replace("\\", "/")
@@ -69,7 +73,13 @@ jobs:
                   while name.startswith("./"):
                       name = name[2:]
 
-                  parts = list(Path(name).parts)
+                  if name.startswith("/"):
+                      raise RuntimeError(f"Unsafe ZIP path: {item.filename}")
+
+                  parts = [
+                      part for part in name.split("/")
+                      if part not in ("", ".")
+                  ]
 
                   if parts and parts[0] == "bundle":
                       parts = parts[1:]
@@ -77,20 +87,53 @@ jobs:
                   if not parts:
                       continue
 
-                  if name.startswith("/") or ".." in parts:
+                  if ".." in parts:
                       raise RuntimeError(f"Unsafe ZIP path: {item.filename}")
+
+                  normalized = "/".join(parts)
+                  is_explicit_dir = item.is_dir() or name.endswith("/")
+
+                  entries.append((item, parts, normalized, is_explicit_dir))
+
+                  if is_explicit_dir:
+                      explicit_dirs.add(normalized)
+
+                  for i in range(1, len(parts)):
+                      inferred_dirs.add("/".join(parts[:i]))
+
+          all_dirs = inferred_dirs | explicit_dirs
+
+          # Create every directory before extracting any files.
+          dest.mkdir(parents=True, exist_ok=True)
+
+          for directory in sorted(all_dirs, key=lambda x: (x.count("/"), x)):
+              target = (dest / Path(*directory.split("/"))).resolve()
+
+              if dest not in target.parents:
+                  raise RuntimeError(f"Unsafe directory: {directory}")
+
+              target.mkdir(parents=True, exist_ok=True)
+
+          # Extract files, skipping entries that are actually directories.
+          with zipfile.ZipFile(src) as z:
+              for item, parts, normalized, is_explicit_dir in entries:
+                  if is_explicit_dir or normalized in inferred_dirs:
+                      continue
 
                   target = (dest / Path(*parts)).resolve()
 
-                  if dest not in target.parents and target != dest:
-                      raise RuntimeError(f"Unsafe ZIP path: {item.filename}")
+                  if dest not in target.parents:
+                      raise RuntimeError(f"Unsafe file: {normalized}")
 
-                  if item.is_dir():
-                      target.mkdir(parents=True, exist_ok=True)
-                  else:
-                      target.parent.mkdir(parents=True, exist_ok=True)
-                      with z.open(item) as inp, open(target, "wb") as out:
-                          out.write(inp.read())
+                  target.parent.mkdir(parents=True, exist_ok=True)
+
+                  if target.exists() and target.is_dir():
+                      raise RuntimeError(
+                          f"File/directory conflict: {normalized}"
+                      )
+
+                  with z.open(item) as inp, open(target, "wb") as out:
+                      out.write(inp.read())
 
           print("SOURCE_EXTRACTION_SUCCESS")
           PY
@@ -136,7 +179,6 @@ jobs:
           test -f "$PROFILE/pso_layouts.tsv"
 
           echo "PROFILE=$PROFILE" >> "$GITHUB_ENV"
-
           export PROFILE
 
           python3 - <<'PY'
