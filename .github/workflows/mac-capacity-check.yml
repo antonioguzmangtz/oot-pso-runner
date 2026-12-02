@@ -1,5 +1,5 @@
 
-name: Mac Capacity Check
+name: Mac Cleanup and Capacity Check
 
 on:
   workflow_dispatch:
@@ -13,7 +13,7 @@ jobs:
     timeout-minutes: 20
 
     steps:
-      - name: Select Xcode 27.2 and verify toolchain
+      - name: Select Xcode 27.2
         shell: bash
         run: |
           set -euo pipefail
@@ -21,11 +21,13 @@ jobs:
           XCODE="/Applications/Xcode_27.2.app/Contents/Developer"
 
           if [ ! -d "$XCODE" ]; then
-            echo "ERROR: Xcode 27.2 was not found."
+            echo "ERROR: Xcode 27.2 not found"
             exit 1
           fi
 
+          sudo xcode-select -s "$XCODE"
           echo "DEVELOPER_DIR=$XCODE" >> "$GITHUB_ENV"
+
           export DEVELOPER_DIR="$XCODE"
 
           echo "===== SELECTED XCODE ====="
@@ -36,8 +38,67 @@ jobs:
           xcrun --sdk iphoneos --show-sdk-version
 
           echo ""
-          echo "===== AVAILABLE SDKS ====="
-          xcodebuild -showsdks
+          echo "===== METAL COMPILERS ====="
+          xcrun --find metal
+          xcrun --find metal-tt
+
+      - name: Remove unused runner software
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "===== SPACE BEFORE CLEANUP ====="
+          df -h /System/Volumes/Data
+
+          echo ""
+          echo "===== REMOVE UNUSED COMPONENTS ====="
+
+          # Android tools are not needed for an iOS build.
+          if [ -d "$HOME/Library/Android" ]; then
+            du -sh "$HOME/Library/Android"
+            rm -rf "$HOME/Library/Android"
+          fi
+
+          # Keep Xcode 27.2. Remove the older full installations.
+          for app in \
+            "/Applications/Xcode_27.1.app" \
+            "/Applications/Xcode_27.app"
+          do
+            if [ -d "$app" ]; then
+              du -sh "$app"
+              sudo rm -rf "$app"
+            fi
+          done
+
+          # These hosted tools are not needed by this build.
+          for tool in \
+            "$HOME/hostedtoolcache/CodeQL" \
+            "$HOME/hostedtoolcache/Java_Temurin-Hotspot_jdk" \
+            "$HOME/hostedtoolcache/go" \
+            "$HOME/hostedtoolcache/Ruby"
+          do
+            if [ -d "$tool" ]; then
+              du -sh "$tool"
+              rm -rf "$tool"
+            fi
+          done
+
+          echo ""
+          echo "CLEANUP_FINISHED"
+
+      - name: Verify Xcode and available storage
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          export DEVELOPER_DIR="/Applications/Xcode_27.2.app/Contents/Developer"
+
+          echo "===== XCODE AFTER CLEANUP ====="
+          xcodebuild -version
+
+          echo ""
+          echo "===== IOS SDK ====="
+          xcrun --sdk iphoneos --show-sdk-version
 
           echo ""
           echo "===== METAL COMPILERS ====="
@@ -45,98 +106,21 @@ jobs:
           xcrun --find metal-tt
 
           echo ""
-          echo "===== XCODE 27.2 VERIFIED ====="
-
-      - name: Inspect available storage
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          echo "===== DISK SPACE ====="
+          echo "===== FINAL DISK SPACE ====="
           df -h /System/Volumes/Data
-
-          echo ""
-          echo "===== EXACT FREE SPACE ====="
 
           python3 - <<'PY'
           import shutil
 
-          for path in [
-              "/",
-              "/System/Volumes/Data",
-              "/Users/runner"
-          ]:
-              try:
-                  d = shutil.disk_usage(path)
-                  print(
-                      f"{path}: "
-                      f"{d.free / 1024**3:.2f} GiB free / "
-                      f"{d.total / 1024**3:.2f} GiB total"
-                  )
-              except Exception as e:
-                  print(f"{path}: {e}")
+          d = shutil.disk_usage("/System/Volumes/Data")
+          free = d.free / 1024**3
+
+          print(f"FREE_GIB: {free:.2f}")
+
+          if free >= 100:
+              print("CAPACITY_TARGET_REACHED")
+          elif free >= 65:
+              print("CAPACITY_IMPROVED_BUT_BELOW_100_GIB")
+          else:
+              print("MORE_STORAGE_REQUIRED")
           PY
-
-          echo ""
-          echo "===== RUNNER ROOT DIRECTORIES ====="
-          du -hd 1 /Users/runner 2>/dev/null | sort -h | tail -30 || true
-
-          echo ""
-          echo "===== RUNNER LIBRARY ====="
-
-          for dir in \
-            /Users/runner/Library \
-            /Users/runner/Library/Caches \
-            /Users/runner/Library/Developer \
-            /Users/runner/Library/Developer/Xcode \
-            /Users/runner/Library/Developer/Xcode/DerivedData \
-            /Users/runner/Library/Developer/CoreSimulator
-          do
-            if [ -d "$dir" ]; then
-              echo ""
-              echo "---- $dir ----"
-              du -hd 1 "$dir" 2>/dev/null | sort -h | tail -20 || true
-            fi
-          done
-
-          echo ""
-          echo "===== OTHER LARGE DIRECTORIES ====="
-
-          for dir in \
-            /Users/runner/.cache \
-            /Users/runner/.npm \
-            /Users/runner/.dotnet \
-            /Users/runner/hostedtoolcache \
-            /Users/runner/actionarchivecache \
-            /Applications \
-            /Library/Developer \
-            /opt/homebrew \
-            /opt/homebrew/Cellar
-          do
-            if [ -d "$dir" ]; then
-              echo ""
-              echo "---- $dir ----"
-              du -hd 1 "$dir" 2>/dev/null | sort -h | tail -20 || true
-            fi
-          done
-
-          echo ""
-          echo "===== INSTALLED XCODE APPLICATIONS ====="
-
-          for app in /Applications/Xcode*.app; do
-            if [ -d "$app" ]; then
-              du -sh "$app"
-            fi
-          done
-
-          echo ""
-          echo "===== DEVELOPER DIRECTORIES ====="
-
-          ls -lah /Library/Developer
-
-          echo ""
-          echo "===== FINAL AVAILABLE SPACE ====="
-          df -h /System/Volumes/Data
-
-          echo ""
-          echo "CAPACITY_DIAGNOSTIC_COMPLETE"
