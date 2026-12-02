@@ -1,0 +1,63 @@
+
+name: Mac Capacity Check
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  capacity:
+    runs-on: xcode-27
+    timeout-minutes: 15
+
+    steps:
+      - name: Check Xcode and Metal
+        shell: bash
+        run: |
+          set -u
+
+          echo "===== XCODE ====="
+          xcodebuild -version
+          echo "Developer directory:"
+          xcode-select -p
+
+          echo ""
+          echo "===== IOS SDK ====="
+          xcrun --sdk iphoneos --show-sdk-version
+
+          echo ""
+          echo "===== METAL COMPILERS ====="
+          xcrun --find metal || true
+          xcrun --find metal-tt || true
+
+          echo ""
+          echo "===== DISK SPACE ====="
+          df -h /System/Volumes/Data
+
+          echo ""
+          echo "===== EXACT FREE SPACE ====="
+          python3 - <<'PY'
+          import shutil
+
+          for path in ["/", "/System/Volumes/Data", "/Users/runner"]:
+              try:
+                  d = shutil.disk_usage(path)
+                  print(
+                      f"{path}: "
+                      f"{d.free / 1024**3:.2f} GiB free / "
+                      f"{d.total / 1024**3:.2f} GiB total"
+                  )
+              except Exception as e:
+                  print(path, e)
+          PY
+
+          echo ""
+          echo "===== LARGEST DIRECTORIES ====="
+          du -hd 1 \
+            /Applications \
+            /Library/Developer \
+            /Users/runner \
+            /opt/homebrew \
+            2>/dev/null | sort -h | tail -25 || true
