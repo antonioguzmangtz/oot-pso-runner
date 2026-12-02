@@ -10,38 +10,62 @@ permissions:
 jobs:
   capacity:
     runs-on: xcode-27
-    timeout-minutes: 15
+    timeout-minutes: 20
 
     steps:
-      - name: Check Xcode and Metal
+      - name: Select Xcode 27.2 and verify toolchain
         shell: bash
         run: |
-          set -u
+          set -euo pipefail
 
-          echo "===== XCODE ====="
+          XCODE="/Applications/Xcode_27.2.app/Contents/Developer"
+
+          if [ ! -d "$XCODE" ]; then
+            echo "ERROR: Xcode 27.2 was not found."
+            exit 1
+          fi
+
+          echo "DEVELOPER_DIR=$XCODE" >> "$GITHUB_ENV"
+          export DEVELOPER_DIR="$XCODE"
+
+          echo "===== SELECTED XCODE ====="
           xcodebuild -version
-          echo "Developer directory:"
-          xcode-select -p
 
           echo ""
           echo "===== IOS SDK ====="
           xcrun --sdk iphoneos --show-sdk-version
 
           echo ""
-          echo "===== METAL COMPILERS ====="
-          xcrun --find metal || true
-          xcrun --find metal-tt || true
+          echo "===== AVAILABLE SDKS ====="
+          xcodebuild -showsdks
 
           echo ""
+          echo "===== METAL COMPILERS ====="
+          xcrun --find metal
+          xcrun --find metal-tt
+
+          echo ""
+          echo "===== XCODE 27.2 VERIFIED ====="
+
+      - name: Inspect available storage
+        shell: bash
+        run: |
+          set -euo pipefail
+
           echo "===== DISK SPACE ====="
           df -h /System/Volumes/Data
 
           echo ""
           echo "===== EXACT FREE SPACE ====="
+
           python3 - <<'PY'
           import shutil
 
-          for path in ["/", "/System/Volumes/Data", "/Users/runner"]:
+          for path in [
+              "/",
+              "/System/Volumes/Data",
+              "/Users/runner"
+          ]:
               try:
                   d = shutil.disk_usage(path)
                   print(
@@ -50,14 +74,69 @@ jobs:
                       f"{d.total / 1024**3:.2f} GiB total"
                   )
               except Exception as e:
-                  print(path, e)
+                  print(f"{path}: {e}")
           PY
 
           echo ""
-          echo "===== LARGEST DIRECTORIES ====="
-          du -hd 1 \
+          echo "===== RUNNER ROOT DIRECTORIES ====="
+          du -hd 1 /Users/runner 2>/dev/null | sort -h | tail -30 || true
+
+          echo ""
+          echo "===== RUNNER LIBRARY ====="
+
+          for dir in \
+            /Users/runner/Library \
+            /Users/runner/Library/Caches \
+            /Users/runner/Library/Developer \
+            /Users/runner/Library/Developer/Xcode \
+            /Users/runner/Library/Developer/Xcode/DerivedData \
+            /Users/runner/Library/Developer/CoreSimulator
+          do
+            if [ -d "$dir" ]; then
+              echo ""
+              echo "---- $dir ----"
+              du -hd 1 "$dir" 2>/dev/null | sort -h | tail -20 || true
+            fi
+          done
+
+          echo ""
+          echo "===== OTHER LARGE DIRECTORIES ====="
+
+          for dir in \
+            /Users/runner/.cache \
+            /Users/runner/.npm \
+            /Users/runner/.dotnet \
+            /Users/runner/hostedtoolcache \
+            /Users/runner/actionarchivecache \
             /Applications \
             /Library/Developer \
-            /Users/runner \
             /opt/homebrew \
-            2>/dev/null | sort -h | tail -25 || true
+            /opt/homebrew/Cellar
+          do
+            if [ -d "$dir" ]; then
+              echo ""
+              echo "---- $dir ----"
+              du -hd 1 "$dir" 2>/dev/null | sort -h | tail -20 || true
+            fi
+          done
+
+          echo ""
+          echo "===== INSTALLED XCODE APPLICATIONS ====="
+
+          for app in /Applications/Xcode*.app; do
+            if [ -d "$app" ]; then
+              du -sh "$app"
+            fi
+          done
+
+          echo ""
+          echo "===== DEVELOPER DIRECTORIES ====="
+
+          ls -lah /Library/Developer
+
+          echo ""
+          echo "===== FINAL AVAILABLE SPACE ====="
+          df -h /System/Volumes/Data
+
+          echo ""
+          echo "CAPACITY_DIAGNOSTIC_COMPLETE"
