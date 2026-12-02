@@ -1,0 +1,198 @@
+
+name: OOT PSO G18P Smoke Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke-test:
+    runs-on: xcode-27
+    timeout-minutes: 90
+
+    env:
+      PRIVATE_REPO: antonioguzmangtz/metal-test
+      RELEASE_TAG: oot-pso-inputs-v1
+      INPUT: ${{ runner.temp }}/oot-input
+      BUNDLE: ${{ runner.temp }}/oot-bundle
+      OUT: ${{ runner.temp }}/oot-output
+      WORK: ${{ runner.temp }}/oot-work
+
+    steps:
+      - name: Prepare folders
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$INPUT" "$BUNDLE" "$OUT" "$WORK"
+
+      - name: Download private inputs
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.METAL_TEST_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          gh release download "$RELEASE_TAG" \
+            --repo "$PRIVATE_REPO" \
+            --pattern "oot-pso-code-profile.zip" \
+            --pattern "shader-*.part" \
+            --dir "$INPUT"
+
+          ls -lh "$INPUT"
+
+      - name: Extract source and profile
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import os
+          import zipfile
+          from pathlib import Path
+
+          src = Path(os.environ["INPUT"]) / "oot-pso-code-profile.zip"
+          dest = Path(os.environ["BUNDLE"]).resolve()
+
+          with zipfile.ZipFile(src) as z:
+              for item in z.infolist():
+                  name = item.filename.replace("\\", "/")
+                  while name.startswith("./"):
+                      name = name[2:]
+
+                  parts = list(Path(name).parts)
+                  if parts and parts[0] == "bundle":
+                      parts = parts[1:]
+
+                  if not parts:
+                      continue
+
+                  if name.startswith("/") or ".." in parts:
+                      raise RuntimeError(f"Unsafe ZIP path: {item.filename}")
+
+                  target = (dest / Path(*parts)).resolve()
+                  if dest not in target.parents and target != dest:
+                      raise RuntimeError(f"Unsafe ZIP path: {item.filename}")
+
+                  if item.is_dir():
+                      target.mkdir(parents=True, exist_ok=True)
+                  else:
+                      target.parent.mkdir(parents=True, exist_ok=True)
+                      with z.open(item) as inp, open(target, "wb") as out:
+                          out.write(inp.read())
+
+          print("SOURCE_EXTRACTION_SUCCESS")
+          PY
+
+          test -f "$BUNDLE/dm/gfx/tools/pso_offline.py"
+          test -f "$BUNDLE/dm/gfx/tools/dmsh_pull.metal"
+          test -f "$BUNDLE/dm/gfx/nvn/dmsh_abi.h"
+          test -f "$BUNDLE/dm/tools/shader_lib.py"
+          echo "FORK_DEPENDENCIES_OK"
+
+      - name: Reconstruct and verify shader image
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cat "$INPUT"/shader-*.part > "$INPUT/b-e2de2a014976.img"
+
+          SIZE=$(stat -f%z "$INPUT/b-e2de2a014976.img")
+          HASH=$(shasum -a 256 "$INPUT/b-e2de2a014976.img" | awk '{print toupper($1)}')
+
+          echo "Size: $SIZE"
+          echo "SHA256: $HASH"
+
+          test "$SIZE" = "5424922752"
+          test "$HASH" = "8771382EF028A9D2C1D098ED20829B456CDA98E946046A9BC91FD19A96C25E34"
+
+          echo "SHADER_IMAGE_VERIFIED"
+
+      - name: Locate profile and create smoke pairs
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          PROFILE_FILE=$(find "$BUNDLE" -name shader_pairs.tsv -print -quit)
+          test -n "$PROFILE_FILE"
+
+          PROFILE=$(dirname "$PROFILE_FILE")
+          test -f "$PROFILE/pso_pairs.tsv"
+
+          export PROFILE
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          profile = Path(os.environ["PROFILE"])
+          files = [
+              profile / "shader_pairs.tsv",
+              profile / "pso_pairs.tsv",
+          ]
+
+          seen = set()
+          selected = []
+
+          for file in files:
+              for line in file.read_text(encoding="utf-8-sig").splitlines():
+                  if not line.strip() or line.lstrip().startswith("#"):
+                      continue
+                  columns = line.split("\t")
+                  if len(columns) < 2 or not columns[0] or not columns[1]:
+                      continue
+                  if line not in seen:
+                      seen.add(line)
+                      selected.append(line)
+                  if len(selected) == 16:
+                      break
+              if len(selected) == 16:
+                  break
+
+          if not selected:
+              raise SystemExit("No valid shader pairs found")
+
+          output = Path(os.environ["INPUT"]) / "smoke-pairs.tsv"
+          output.write_text("\n".join(selected) + "\n", encoding="utf-8")
+          print(f"SMOKE_PAIRS: {len(selected)}")
+          PY
+
+      - name: Compile real Ocarina G18P shaders
+        shell: bash
+        timeout-minutes: 65
+        run: |
+          set -euo pipefail
+
+          PROFILE_FILE=$(find "$BUNDLE" -name shader_pairs.tsv -print -quit)
+          PROFILE=$(dirname "$PROFILE_FILE")
+
+          python3 "$BUNDLE/dm/gfx/tools/pso_offline.py" \
+            --msl "$INPUT/b-e2de2a014976" \
+            --out "$OUT" \
+            --work "$WORK" \
+            --gpu g18p \
+            --platform ios \
+            --os-min 27.0 \
+            --depth gl \
+            --pairs "$INPUT/smoke-pairs.tsv" \
+            --no-compute \
+            --batch-size 1000 \
+            --jobs 1
+
+          test -s "$OUT/applegpu_g18p.mtl4a"
+          echo "REAL_OCARINA_G18P_SUCCESS"
+
+      - name: Upload smoke result to private release
+        if: success()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.METAL_TEST_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          gh release upload "$RELEASE_TAG" \
+            "$OUT/applegpu_g18p.mtl4a#oot-pso-g18p-smoke.mtl4a" \
+            --repo "$PRIVATE_REPO" \
+            --clobber
+
+          echo "PRIVATE_SMOKE_UPLOAD_SUCCESS"
