@@ -1,5 +1,5 @@
 
-name: OOT PSO G18P Smoke Test
+name: OOT PSO G18P Full Build
 
 on:
   workflow_dispatch:
@@ -8,9 +8,9 @@ permissions:
   contents: read
 
 jobs:
-  smoke-test:
+  full-build:
     runs-on: xcode-27
-    timeout-minutes: 90
+    timeout-minutes: 360
 
     env:
       PRIVATE_REPO: antonioguzmangtz/metal-test
@@ -91,22 +91,23 @@ jobs:
                       raise RuntimeError(f"Unsafe ZIP path: {item.filename}")
 
                   normalized = "/".join(parts)
-                  is_explicit_dir = item.is_dir() or name.endswith("/")
+                  is_dir = item.is_dir() or name.endswith("/")
 
-                  entries.append((item, parts, normalized, is_explicit_dir))
+                  entries.append((item, parts, normalized, is_dir))
 
-                  if is_explicit_dir:
+                  if is_dir:
                       explicit_dirs.add(normalized)
 
                   for i in range(1, len(parts)):
                       inferred_dirs.add("/".join(parts[:i]))
 
           all_dirs = inferred_dirs | explicit_dirs
-
-          # Create every directory before extracting any files.
           dest.mkdir(parents=True, exist_ok=True)
 
-          for directory in sorted(all_dirs, key=lambda x: (x.count("/"), x)):
+          for directory in sorted(
+              all_dirs,
+              key=lambda x: (x.count("/"), x)
+          ):
               target = (dest / Path(*directory.split("/"))).resolve()
 
               if dest not in target.parents:
@@ -114,10 +115,9 @@ jobs:
 
               target.mkdir(parents=True, exist_ok=True)
 
-          # Extract files, skipping entries that are actually directories.
           with zipfile.ZipFile(src) as z:
-              for item, parts, normalized, is_explicit_dir in entries:
-                  if is_explicit_dir or normalized in inferred_dirs:
+              for item, parts, normalized, is_dir in entries:
+                  if is_dir or normalized in inferred_dirs:
                       continue
 
                   target = (dest / Path(*parts)).resolve()
@@ -163,7 +163,7 @@ jobs:
 
           echo "SHADER_IMAGE_VERIFIED"
 
-      - name: Locate profile and create smoke pairs
+      - name: Locate profile and check disk space
         shell: bash
         run: |
           set -euo pipefail
@@ -179,56 +179,35 @@ jobs:
           test -f "$PROFILE/pso_layouts.tsv"
 
           echo "PROFILE=$PROFILE" >> "$GITHUB_ENV"
-          export PROFILE
 
-          python3 - <<'PY'
-          import os
-          from pathlib import Path
+          echo "Profile: $PROFILE"
+          echo "Available disk space:"
 
-          profile = Path(os.environ["PROFILE"])
+          df -h "$WORK"
 
-          files = [
-              profile / "shader_pairs.tsv",
-              profile / "pso_pairs.tsv",
-          ]
+          FREE_KB=$(df -Pk "$WORK" | awk 'END {print $4}')
+          FREE_GIB=$((FREE_KB / 1024 / 1024))
 
-          seen = set()
-          selected = []
+          echo "Free GiB: $FREE_GIB"
 
-          for file in files:
-              for line in file.read_text(encoding="utf-8-sig").splitlines():
-                  if not line.strip() or line.lstrip().startswith("#"):
-                      continue
+          if [ "$FREE_GIB" -lt 24 ]; then
+            echo "ERROR: Less than 24 GiB free for compilation."
+            exit 1
+          fi
 
-                  columns = line.split("\t")
+          echo "PROFILE_AND_DISK_OK"
 
-                  if len(columns) < 2 or not columns[0] or not columns[1]:
-                      continue
-
-                  if line not in seen:
-                      seen.add(line)
-                      selected.append(line)
-
-                  if len(selected) >= 16:
-                      break
-
-              if len(selected) >= 16:
-                  break
-
-          if not selected:
-              raise SystemExit("No valid shader pairs found")
-
-          output = Path(os.environ["INPUT"]) / "smoke-pairs.tsv"
-          output.write_text("\n".join(selected) + "\n", encoding="utf-8")
-
-          print(f"SMOKE_PAIRS: {len(selected)}")
-          PY
-
-      - name: Compile real Ocarina G18P shaders
+      - name: Compile full Ocarina G18P archive
         shell: bash
-        timeout-minutes: 65
+        timeout-minutes: 330
         run: |
           set -euo pipefail
+
+          echo "Starting full Ocarina of Time PSO compilation"
+          echo "GPU: applegpu_g18p"
+          echo "Platform: iOS"
+          echo "Minimum iOS: 27.0"
+          echo "Depth: gl"
 
           python3 "$BUNDLE/dm/gfx/tools/pso_offline.py" \
             --msl "$INPUT/b-e2de2a014976" \
@@ -238,29 +217,140 @@ jobs:
             --platform ios \
             --os-min 27.0 \
             --depth gl \
-            --pairs "$INPUT/smoke-pairs.tsv" \
+            --pairs "$PROFILE/shader_pairs.tsv" \
+            --pairs "$PROFILE/pso_pairs.tsv" \
             --shader-map "$PROFILE/shader_map.tsv" \
             --manifest "$PROFILE/pso_manifest.tsv" \
             --layouts "$PROFILE/pso_layouts.tsv" \
-            --no-compute \
             --batch-size 1000 \
             --jobs 1
 
           test -s "$OUT/applegpu_g18p.mtl4a"
+          test -s "$OUT/prebuilt.tsv"
+          test -s "$OUT/archive.tsv"
 
-          echo "REAL_OCARINA_G18P_SUCCESS"
+          echo "FULL_OCARINA_G18P_SUCCESS"
 
-      - name: Upload smoke result to private release
-        if: success()
+          echo "Generated files:"
+          ls -lh "$OUT"
+
+          echo "Final archive size:"
+          du -h "$OUT/applegpu_g18p.mtl4a"
+
+      - name: Split archive into private-release-sized parts
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          out = Path(os.environ["OUT"])
+          source = out / "applegpu_g18p.mtl4a"
+
+          if not source.is_file() or source.stat().st_size == 0:
+              raise SystemExit("Full archive is missing or empty")
+
+          run_id = os.environ["GITHUB_RUN_ID"]
+          chunk_size = 1_800_000_000
+
+          parts = []
+          full_hash = hashlib.sha256()
+          total_size = 0
+          index = 0
+
+          with source.open("rb") as inp:
+              while True:
+                  data = inp.read(chunk_size)
+                  if not data:
+                      break
+
+                  name = f"oot-pso-g18p-{run_id}.part{index:03d}"
+                  path = out / name
+
+                  with path.open("wb") as dst:
+                      dst.write(data)
+
+                  digest = hashlib.sha256(data).hexdigest().upper()
+                  full_hash.update(data)
+                  total_size += len(data)
+
+                  parts.append({
+                      "name": name,
+                      "size": len(data),
+                      "sha256": digest
+                  })
+
+                  print(f"Created {name}: {len(data)} bytes")
+                  index += 1
+
+          if not parts:
+              raise SystemExit("No archive parts were generated")
+
+          manifest = {
+              "archive": "applegpu_g18p.mtl4a",
+              "size": total_size,
+              "sha256": full_hash.hexdigest().upper(),
+              "chunk_size": chunk_size,
+              "parts": parts
+          }
+
+          manifest_path = out / "oot-pso-g18p-manifest.json"
+          manifest_path.write_text(
+              json.dumps(manifest, indent=2) + "\n",
+              encoding="utf-8"
+          )
+
+          print(f"FULL_ARCHIVE_SIZE: {total_size}")
+          print(f"FULL_ARCHIVE_SHA256: {manifest['sha256']}")
+          print(f"ARCHIVE_PARTS: {len(parts)}")
+          print("ARCHIVE_SPLIT_SUCCESS")
+          PY
+
+      - name: Upload complete archive to private release
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.METAL_TEST_TOKEN }}
         run: |
           set -euo pipefail
 
+          assets=()
+
+          while IFS= read -r filename; do
+            assets+=("$OUT/$filename")
+          done < <(
+            python3 - "$OUT/oot-pso-g18p-manifest.json" <<'PY'
+          import json
+          import sys
+
+          data = json.load(open(sys.argv[1], encoding="utf-8"))
+
+          for part in data["parts"]:
+              print(part["name"])
+
+          print("oot-pso-g18p-manifest.json")
+          PY
+          )
+
+          for name in \
+            prebuilt.tsv \
+            archive.tsv \
+            rest_pairs.tsv \
+            layout_bases.tsv
+          do
+            if [ -s "$OUT/$name" ]; then
+              assets+=("$OUT/$name")
+            fi
+          done
+
+          echo "Uploading ${#assets[@]} files to private release"
+
           gh release upload "$RELEASE_TAG" \
-            "$OUT/applegpu_g18p.mtl4a#oot-pso-g18p-smoke.mtl4a" \
+            "${assets[@]}" \
             --repo "$PRIVATE_REPO" \
             --clobber
 
-          echo "PRIVATE_SMOKE_UPLOAD_SUCCESS"
+          echo "PRIVATE_FULL_ARCHIVE_UPLOAD_SUCCESS"
