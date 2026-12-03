@@ -364,7 +364,7 @@ jobs:
 
       - name: Build Kid with Sword Remake L10.5 for iPhone 17 Pro
         shell: bash
-        timeout-minutes: 300
+        timeout-minutes: 340
         run: |
           set -euo pipefail
 
