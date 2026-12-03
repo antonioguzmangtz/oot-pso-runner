@@ -1,4 +1,4 @@
-name: KWS L10.5 Full iOS Build
+name: KWS L10.5 iOS Build - Two Stages
 
 on:
   workflow_dispatch:
@@ -7,51 +7,44 @@ permissions:
   contents: read
 
 jobs:
-  build:
+  prepare-shaders:
+    name: 1 - Extract game and build reusable iOS shader cache
     runs-on: xcode-27
     timeout-minutes: 360
 
     env:
       PRIVATE_REPO: antonioguzmangtz/metal-test
       INPUT_TAG: oot-pso-inputs-v1
-      OUTPUT_TAG: oot-kws-l10.5-g18p-v1
+      CACHE_TAG: oot-kws-l10.5-shader-cache-${{ github.run_id }}
       EXPECTED_NUP_BYTES: "25622267860"
       EXPECTED_NUP_SHA256: "85B08E81A2A08612F88DE1063C8581FE088F7554303AA1FF207972D729B5916F"
+      INPUT_DIR: /Users/runner/work/_temp/oot-nup-input
+      NUP_PATH: /Users/runner/work/_temp/oot-nup-input/OcarinaOfTime-v131072.nup
+      SOURCE_DIR: /Users/runner/work/_temp/kid-with-sword-remake
+      WORK_DIR: /Users/runner/work/_temp/kws-work
+      OUT_DIR: /Users/runner/work/_temp/kws-output
+      ENV_FILE: /Users/runner/work/_temp/kws-env.txt
 
     steps:
       - name: Clean runner and select Xcode 27.2
         shell: bash
         run: |
           set -euo pipefail
-
           XCODE="/Applications/Xcode_27.2.app/Contents/Developer"
-          if [ ! -d "$XCODE" ]; then
-            echo "ERROR: Xcode 27.2 not found"
-            exit 1
-          fi
-
+          test -d "$XCODE" || { echo "Xcode 27.2 not found"; exit 1; }
           sudo xcode-select --switch "$XCODE"
           echo "DEVELOPER_DIR=$XCODE" >> "$GITHUB_ENV"
-
           rm -rf "$HOME/Library/Android" "$HOME/.dotnet" "$HOME/.rustup"
-          sudo rm -rf \
-            "/Applications/Xcode_27.1.app" \
-            "/Applications/Xcode_27.app"
-          rm -rf \
-            "$HOME/hostedtoolcache/CodeQL" \
-            "$HOME/hostedtoolcache/Java_Temurin-Hotspot_jdk" \
-            "$HOME/hostedtoolcache/go" \
-            "$HOME/hostedtoolcache/Ruby"
-
+          sudo rm -rf "/Applications/Xcode_27.1.app" "/Applications/Xcode_27.app"
+          rm -rf "$HOME/hostedtoolcache/CodeQL" \
+                 "$HOME/hostedtoolcache/Java_Temurin-Hotspot_jdk" \
+                 "$HOME/hostedtoolcache/go" \
+                 "$HOME/hostedtoolcache/Ruby"
           export DEVELOPER_DIR="$XCODE"
-          echo "===== XCODE ====="
           xcodebuild -version
-          echo "===== IOS SDK ====="
           xcrun --sdk iphoneos --show-sdk-version
-          echo "===== METAL ====="
           xcrun --find metal
           xcrun --find metal-tt
-          echo "===== FREE SPACE ====="
           df -h /System/Volumes/Data
 
       - name: Set up Python
@@ -63,17 +56,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          echo "INPUT_DIR=$RUNNER_TEMP/oot-nup-input" >> "$GITHUB_ENV"
-          echo "NUP_PATH=$RUNNER_TEMP/oot-nup-input/OcarinaOfTime-v131072.nup" >> "$GITHUB_ENV"
-          echo "SOURCE_DIR=$RUNNER_TEMP/kid-with-sword-remake" >> "$GITHUB_ENV"
-          echo "WORK_DIR=$RUNNER_TEMP/kws-work" >> "$GITHUB_ENV"
-          echo "OUT_DIR=$RUNNER_TEMP/kws-output" >> "$GITHUB_ENV"
-          echo "ENV_FILE=$RUNNER_TEMP/kws-env.txt" >> "$GITHUB_ENV"
-          mkdir -p \
-            "$RUNNER_TEMP/oot-nup-input" \
-            "$RUNNER_TEMP/kid-with-sword-remake" \
-            "$RUNNER_TEMP/kws-work" \
-            "$RUNNER_TEMP/kws-output"
+          mkdir -p "$INPUT_DIR" "$SOURCE_DIR" "$WORK_DIR" "$OUT_DIR"
 
       - name: Download private NUP parts
         shell: bash
@@ -86,7 +69,6 @@ jobs:
             --pattern "oot-nup-v131072.part*" \
             --pattern "oot-nup-v131072-manifest.json" \
             --dir "$INPUT_DIR"
-          echo "===== DOWNLOADED PARTS ====="
           ls -lh "$INPUT_DIR"
 
       - name: Reconstruct and verify NUP
@@ -94,111 +76,70 @@ jobs:
         run: |
           set -euo pipefail
           python - <<'PY'
-          import hashlib
-          import json
-          import os
+          import hashlib, json, os
           from pathlib import Path
 
           folder = Path(os.environ["INPUT_DIR"])
-          manifest_path = folder / "oot-nup-v131072-manifest.json"
-          output = Path(os.environ["NUP_PATH"])
-
-          manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+          manifest = json.loads((folder / "oot-nup-v131072-manifest.json").read_text(encoding="utf-8-sig"))
           expected_size = int(os.environ["EXPECTED_NUP_BYTES"])
           expected_hash = os.environ["EXPECTED_NUP_SHA256"].upper()
-
-          if int(manifest["total_bytes"]) != expected_size:
-              raise SystemExit("Manifest size does not match expected NUP size")
-          if manifest["sha256"].upper() != expected_hash:
-              raise SystemExit("Manifest SHA256 does not match expected NUP")
-
+          if int(manifest["total_bytes"]) != expected_size or manifest["sha256"].upper() != expected_hash:
+              raise SystemExit("NUP manifest does not match the expected original")
           parts = manifest["parts"]
           if len(parts) != 15:
-              raise SystemExit(f"Expected 15 parts, found {len(parts)}")
-
-          full_hash = hashlib.sha256()
+              raise SystemExit(f"Expected 15 NUP parts, found {len(parts)}")
+          digest = hashlib.sha256()
           total = 0
-          print("===== RECONSTRUCTING NUP =====")
-
-          with output.open("wb") as destination:
+          output = Path(os.environ["NUP_PATH"])
+          with output.open("wb") as dst:
               for item in parts:
                   name = item.get("Name", item.get("name"))
                   size = int(item.get("Size", item.get("size")))
                   if Path(name).name != name:
-                      raise SystemExit(f"Invalid part name: {name}")
-                  source = folder / name
-                  if not source.is_file():
-                      raise SystemExit(f"Missing part: {name}")
-                  if source.stat().st_size != size:
-                      raise SystemExit(f"Incorrect size: {name}")
-
-                  with source.open("rb") as part:
-                      while True:
-                          block = part.read(16 * 1024 * 1024)
-                          if not block:
-                              break
-                          destination.write(block)
-                          full_hash.update(block)
+                      raise SystemExit(f"Invalid NUP part name: {name}")
+                  part_path = folder / name
+                  if not part_path.is_file() or part_path.stat().st_size != size:
+                      raise SystemExit(f"Missing or incorrect NUP part: {name}")
+                  with part_path.open("rb") as src:
+                      while block := src.read(16 * 1024 * 1024):
+                          dst.write(block)
+                          digest.update(block)
                           total += len(block)
-                  print(f"VERIFIED PART: {name}")
-
-          actual_hash = full_hash.hexdigest().upper()
-          print(f"TOTAL BYTES: {total}")
-          print(f"SHA256: {actual_hash}")
-          if total != expected_size:
-              raise SystemExit("Reconstructed NUP has incorrect size")
-          if actual_hash != expected_hash:
-              raise SystemExit("NUP SHA256 verification failed")
-
-          for item in parts:
-              name = item.get("Name", item.get("name"))
-              (folder / name).unlink()
-
-          print("NUP_RECONSTRUCTION_SUCCESS")
-          print("NUP_SHA256_VERIFIED")
-          print("NUP_PARTS_REMOVED")
+                  # Remove each fragment after consuming it; avoids keeping both
+                  # all fragments and the reconstructed 23.9 GiB NUP on disk.
+                  part_path.unlink()
+          if total != expected_size or digest.hexdigest().upper() != expected_hash:
+              raise SystemExit("Reconstructed NUP size or SHA256 is incorrect")
+          print(f"NUP_RECONSTRUCTION_VERIFIED: {total} bytes")
           PY
-          echo "===== DISK AFTER NUP RECONSTRUCTION ====="
           df -h /System/Volumes/Data
 
-      - name: Download official Kid with Sword Remake
+      - name: Download official Kid with Sword Remake L
         shell: bash
         run: |
           set -euo pipefail
-          git clone \
-            --depth 1 \
-            --single-branch \
-            --branch L \
-            https://github.com/cheemu21/kid-with-sword-remake.git \
-            "$SOURCE_DIR"
-
-          echo "===== SOURCE VERSION ====="
-          git -C "$SOURCE_DIR" log -1 --oneline
+          git clone --depth 1 --single-branch --branch L \
+            https://github.com/cheemu21/kid-with-sword-remake.git "$SOURCE_DIR"
+          SOURCE_COMMIT="$(git -C "$SOURCE_DIR" rev-parse HEAD)"
+          echo "SOURCE_COMMIT=$SOURCE_COMMIT" >> "$GITHUB_ENV"
           grep -q '^## Latest: L10.5$' "$SOURCE_DIR/README.md"
           test -f "$SOURCE_DIR/dm/games/0400486024DEC000/game.tsv"
-          grep -F $'build\tv131072\t' \
-            "$SOURCE_DIR/dm/games/0400486024DEC000/game.tsv"
-          echo "OFFICIAL_L10_5_PROFILE_VERIFIED"
+          grep -F $'build\tv131072\t' "$SOURCE_DIR/dm/games/0400486024DEC000/game.tsv"
+          echo "SOURCE_COMMIT=$SOURCE_COMMIT"
+          echo "OFFICIAL_L10_5_SOURCE_VERIFIED"
 
-      # This patch closes the NUP container and removes its 23.9 GiB source
-      # only after extraction, shader compilation and PSO generation are done.
-      # It runs before the builder's free-space check and before IPA packaging.
-      - name: Patch builder to free NUP before IPA packaging
+      - name: Patch builder to free NUP after extraction and shaders
         shell: bash
         run: |
           set -euo pipefail
           python - "$SOURCE_DIR/scripts/build_ipa_from_nsp.py" <<'PY'
-          import ast
-          import sys
+          import ast, sys
           from pathlib import Path
-
           path = Path(sys.argv[1])
           source = path.read_text(encoding="utf-8")
           anchor = "    if not prepare_xcode and free_gb(out_ipa.parent) < 5:"
-
           if source.count(anchor) != 1:
-              raise SystemExit("STOP: expected IPA free-space check was not found exactly once")
-
+              raise SystemExit("Expected NUP cleanup insertion point was not found exactly once")
           insertion = (
               "    if nup:\n"
               "        nup_size = nup.stat().st_size\n"
@@ -206,11 +147,10 @@ jobs:
               "        nup.unlink()\n"
               "        say(f'FREED_SOURCE_NUP_BEFORE_IPA: {nup_size / 2**30:.2f} GiB')\n"
           )
-
           patched = source.replace(anchor, insertion + anchor)
           ast.parse(patched, filename=str(path))
           path.write_text(patched, encoding="utf-8")
-          print("BUILDER_PATCH_OK")
+          print("BUILDER_NUP_CLEANUP_PATCH_OK")
           PY
 
       - name: Install Homebrew dependencies
@@ -220,11 +160,9 @@ jobs:
           export PATH="/opt/homebrew/bin:/opt/homebrew/sbin:$PATH"
           export HOMEBREW_NO_AUTO_UPDATE=1
           brew install xcodegen zstd glslang
-          echo "===== DEPENDENCIES ====="
           xcodegen --version
           zstd --version
           glslangValidator --version
-          echo "===== METAL 27.2 ====="
           export DEVELOPER_DIR="/Applications/Xcode_27.2.app/Contents/Developer"
           xcrun --find metal
           xcrun --find metal-tt
@@ -235,33 +173,23 @@ jobs:
           set -euo pipefail
           VENV="$RUNNER_TEMP/kws-venv"
           python -m venv "$VENV"
-          "$VENV/bin/python" -m pip install \
-            --disable-pip-version-check \
-            --no-cache-dir \
-            lz4 \
-            "capstone>=5,<6" \
-            fonttools \
-            nsz \
-            zbic \
-            zstandard \
+          "$VENV/bin/python" -m pip install --disable-pip-version-check --no-cache-dir \
+            lz4 "capstone>=5,<6" fonttools nsz zbic zstandard \
             'backports.zstd; python_version < "3.14"'
           echo "KWS_PYTHON=$VENV/bin/python" >> "$GITHUB_ENV"
-          "$VENV/bin/python" --version
 
-      - name: Check build capacity
+      - name: Check first-stage disk capacity
         shell: bash
         run: |
           set -euo pipefail
-          df -h /System/Volumes/Data
           python - <<'PY'
-          import os
-          import shutil
+          import os, shutil
           free = shutil.disk_usage(os.environ["WORK_DIR"]).free / 2**30
-          print(f"FREE_GIB_BEFORE_BUILD: {free:.2f}")
+          print(f"FREE_GIB_AFTER_NUP_RECONSTRUCTION: {free:.2f}")
           if free < 40:
-              raise SystemExit("Insufficient working space after NUP reconstruction")
+              raise SystemExit("Less than 40 GiB free before the first extraction")
           PY
-          echo "BUILD_CAPACITY_CHECK_PASSED"
+          df -h /System/Volumes/Data
 
       - name: Write official L10.5 iPhone settings
         shell: bash
@@ -283,27 +211,445 @@ jobs:
           EOF
           cat "$ENV_FILE"
 
-      - name: Build Kid with Sword Remake L10.5 for iPhone 17 Pro
+      - name: Prepare extraction and reusable shader cache (no IPA yet)
         shell: bash
-        timeout-minutes: 340
+        timeout-minutes: 260
         run: |
           set -euo pipefail
           export DEVELOPER_DIR="/Applications/Xcode_27.2.app/Contents/Developer"
           export J=2
           export PYTHONUNBUFFERED=1
+          "$KWS_PYTHON" "$SOURCE_DIR/scripts/build_ipa_from_nsp.py" \
+            "$NUP_PATH" \
+            --title-id 0400486024DEC000 \
+            --package v131072 \
+            --platform ios \
+            --romfs separate \
+            --keep-extracted \
+            --gpu g18p \
+            --prepare-xcode \
+            --env-file "$ENV_FILE" \
+            --work-dir "$WORK_DIR" \
+            --out "$OUT_DIR/ZeldaOcarinaOfTime-L10.5-G18P.ipa" \
+            --progress lines
+          echo "SHADER_PREPARATION_COMPLETED"
+          df -h /System/Volumes/Data
+          test -d "$WORK_DIR/shader/ios"
+          test -d "$WORK_DIR/shader/cache"
 
-          echo "===== BUILD INPUT ====="
-          echo "$NUP_PATH"
-          echo "===== BUILD CONFIGURATION ====="
-          echo "Fork: L10.5"
-          echo "Xcode: 27.2"
-          echo "Platform: iOS"
-          echo "Game version: v131072"
-          echo "GPU: G18P (A19 / A19 Pro)"
-          echo "RomFS: separate"
+      - name: Save minimal reusable shader libraries to private release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.METAL_TEST_TOKEN }}
+        timeout-minutes: 90
+        run: |
+          set -euo pipefail
+          export PATH="/opt/homebrew/bin:/opt/homebrew/sbin:$PATH"
+          CACHE_DIR="$RUNNER_TEMP/kws-cache-upload"
+          mkdir -p "$CACHE_DIR"
+          test -d "$WORK_DIR/profile"
+          shopt -s nullglob
+          MAC_IMAGES=("$WORK_DIR"/shader/cache/b-*.img)
+          IOS_IMAGES=("$WORK_DIR"/shader/ios/b-*.img)
+          IOS_KEYS=("$WORK_DIR"/shader/ios/b-*.key)
+          MAC_KEYS=("$WORK_DIR"/shader/mac-b-*.key)
+          if [ "${#MAC_IMAGES[@]}" -ne 1 ] || [ "${#IOS_IMAGES[@]}" -ne 1 ] || [ "${#IOS_KEYS[@]}" -ne 1 ]; then
+            echo "Expected exactly one completed Mac image, one iOS image and one iOS key."
+            echo "Mac images: ${#MAC_IMAGES[@]} | iOS images: ${#IOS_IMAGES[@]} | iOS keys: ${#IOS_KEYS[@]}"
+            find "$WORK_DIR/shader" -maxdepth 3 -type f -name 'b-*' -print | head -100 || true
+            exit 1
+          fi
+          echo "===== MINIMAL SHADER CACHE INPUTS ====="
+          ls -lh "${MAC_IMAGES[0]}" "${IOS_IMAGES[0]}" "${IOS_KEYS[0]}"
+          if [ "${#MAC_KEYS[@]}" -gt 0 ]; then ls -lh "${MAC_KEYS[@]}"; fi
+          du -sh "$WORK_DIR/profile"
+          df -h /System/Volumes/Data
 
-          "$KWS_PYTHON" \
-            "$SOURCE_DIR/scripts/build_ipa_from_nsp.py" \
+          if ! gh release view "$CACHE_TAG" --repo "$PRIVATE_REPO" >/dev/null 2>&1; then
+            gh release create "$CACHE_TAG" --repo "$PRIVATE_REPO" \
+              --title "KWS L10.5 shader cache run $GITHUB_RUN_ID" \
+              --notes "Private reusable Mac+iOS shader library images and profile for source commit $SOURCE_COMMIT. The shader package is regenerated in stage 2; compiled Metal libraries are retained."
+          fi
+
+          cat > "$RUNNER_TEMP/upload_shader_cache_stream.py" <<'PY'
+          import hashlib, json, os, subprocess, sys
+          from pathlib import Path
+
+          folder = Path(sys.argv[1])
+          repo, tag, commit = sys.argv[2:5]
+          chunk_size = 1_800_000_000
+          full_hash = hashlib.sha256()
+          parts = []
+          total = 0
+          index = 0
+
+          while True:
+              name = f"kws-shader-cache.part{index:03d}"
+              target = folder / name
+              size = 0
+              part_hash = hashlib.sha256()
+              with target.open("wb") as out:
+                  while size < chunk_size:
+                      block = sys.stdin.buffer.read(min(64 * 1024 * 1024, chunk_size - size))
+                      if not block:
+                          break
+                      out.write(block)
+                      size += len(block)
+                      total += len(block)
+                      full_hash.update(block)
+                      part_hash.update(block)
+              if size == 0:
+                  target.unlink(missing_ok=True)
+                  break
+              record = {"name": name, "size": size, "sha256": part_hash.hexdigest().upper()}
+              subprocess.run(["gh", "release", "upload", tag, str(target), "--repo", repo, "--clobber"], check=True)
+              target.unlink()
+              parts.append(record)
+              print(f"UPLOADED_SHADER_CACHE_PART: {name} {size} bytes", flush=True)
+              index += 1
+              if size < chunk_size:
+                  break
+
+          if not parts:
+              raise SystemExit("The shader cache stream was empty")
+          manifest = {
+              "format": 2,
+              "source_commit": commit,
+              "archive_name": "kws-shader-cache.tar.zst",
+              "archive_size": total,
+              "archive_sha256": full_hash.hexdigest().upper(),
+              "chunk_size_bytes": chunk_size,
+              "parts": parts,
+              "contents": ["shader/cache/b-*.img", "shader/ios/b-*.img", "shader/ios/b-*.key", "shader/mac-b-*.key (when present)", "profile/**"],
+          }
+          manifest_path = folder / "kws-shader-cache-manifest.json"
+          manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          subprocess.run(["gh", "release", "upload", tag, str(manifest_path), "--repo", repo, "--clobber"], check=True)
+          print(f"SHADER_CACHE_ARCHIVE_BYTES: {total}")
+          print(f"SHADER_CACHE_ARCHIVE_SHA256: {manifest['archive_sha256']}")
+          print(f"SHADER_CACHE_PART_COUNT: {len(parts)}")
+          print("PRIVATE_SHADER_CACHE_SAVED", flush=True)
+          PY
+
+          TAR_ITEMS=("shader/cache/${MAC_IMAGES[0]##*/}" "shader/ios/${IOS_IMAGES[0]##*/}" "shader/ios/${IOS_KEYS[0]##*/}" "profile")
+          for mac_key in "${MAC_KEYS[@]}"; do TAR_ITEMS+=("shader/${mac_key##*/}"); done
+          tar -C "$WORK_DIR" -cf - "${TAR_ITEMS[@]}" \
+            | zstd -1 -T0 -c \
+            | "$KWS_PYTHON" "$RUNNER_TEMP/upload_shader_cache_stream.py" "$CACHE_DIR" "$PRIVATE_REPO" "$CACHE_TAG" "$SOURCE_COMMIT"
+          rm -rf "$CACHE_DIR"
+          gh release view "$CACHE_TAG" --repo "$PRIVATE_REPO"
+
+      - name: Upload preparation logs if the job fails
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kws-l10.5-shader-preparation-logs
+          path: |
+            ${{ runner.temp }}/kws-work/logs/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  build-ipa:
+    name: 2 - Reuse shader cache and build IPA + RomFS
+    needs: prepare-shaders
+    runs-on: xcode-27
+    timeout-minutes: 360
+
+    env:
+      PRIVATE_REPO: antonioguzmangtz/metal-test
+      INPUT_TAG: oot-pso-inputs-v1
+      CACHE_TAG: oot-kws-l10.5-shader-cache-${{ github.run_id }}
+      OUTPUT_TAG: oot-kws-l10.5-g18p-v1
+      EXPECTED_NUP_BYTES: "25622267860"
+      EXPECTED_NUP_SHA256: "85B08E81A2A08612F88DE1063C8581FE088F7554303AA1FF207972D729B5916F"
+      INPUT_DIR: /Users/runner/work/_temp/oot-nup-input
+      NUP_PATH: /Users/runner/work/_temp/oot-nup-input/OcarinaOfTime-v131072.nup
+      SOURCE_DIR: /Users/runner/work/_temp/kid-with-sword-remake
+      WORK_DIR: /Users/runner/work/_temp/kws-work
+      OUT_DIR: /Users/runner/work/_temp/kws-output
+      ENV_FILE: /Users/runner/work/_temp/kws-env.txt
+      CACHE_DIR: /Users/runner/work/_temp/kws-cache-download
+
+    steps:
+      - name: Clean runner and select Xcode 27.2
+        shell: bash
+        run: |
+          set -euo pipefail
+          XCODE="/Applications/Xcode_27.2.app/Contents/Developer"
+          test -d "$XCODE" || { echo "Xcode 27.2 not found"; exit 1; }
+          sudo xcode-select --switch "$XCODE"
+          echo "DEVELOPER_DIR=$XCODE" >> "$GITHUB_ENV"
+          rm -rf "$HOME/Library/Android" "$HOME/.dotnet" "$HOME/.rustup"
+          sudo rm -rf "/Applications/Xcode_27.1.app" "/Applications/Xcode_27.app"
+          rm -rf "$HOME/hostedtoolcache/CodeQL" \
+                 "$HOME/hostedtoolcache/Java_Temurin-Hotspot_jdk" \
+                 "$HOME/hostedtoolcache/go" \
+                 "$HOME/hostedtoolcache/Ruby"
+          export DEVELOPER_DIR="$XCODE"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun --find metal
+          xcrun --find metal-tt
+          df -h /System/Volumes/Data
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Prepare folders
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$INPUT_DIR" "$SOURCE_DIR" "$WORK_DIR" "$OUT_DIR" "$CACHE_DIR"
+
+      - name: Download shader-cache manifest and parts
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.METAL_TEST_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release download "$CACHE_TAG" --repo "$PRIVATE_REPO" \
+            --pattern "kws-shader-cache-manifest.json" --dir "$CACHE_DIR"
+          gh release download "$CACHE_TAG" --repo "$PRIVATE_REPO" \
+            --pattern "kws-shader-cache.part*" --dir "$CACHE_DIR"
+          ls -lh "$CACHE_DIR"
+
+      - name: Verify and restore reusable shader cache
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - "$CACHE_DIR/kws-shader-cache-manifest.json" "$CACHE_DIR" "$RUNNER_TEMP/kws-cache-parts.txt" <<'PY'
+          import hashlib, json, sys
+          from pathlib import Path
+          manifest_path, folder, list_path = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
+          m = json.loads(manifest_path.read_text())
+          if m.get("format") not in (1, 2) or not m.get("source_commit"):
+              raise SystemExit("Invalid shader-cache manifest")
+          full = hashlib.sha256()
+          total = 0
+          names = []
+          for item in m["parts"]:
+              name = item["name"]
+              if Path(name).name != name:
+                  raise SystemExit(f"Invalid cache part name: {name}")
+              path = folder / name
+              if not path.is_file() or path.stat().st_size != int(item["size"]):
+                  raise SystemExit(f"Missing or incorrect cache part: {name}")
+              part_hash = hashlib.sha256()
+              with path.open("rb") as f:
+                  while block := f.read(16 * 1024 * 1024):
+                      full.update(block)
+                      part_hash.update(block)
+                      total += len(block)
+              if part_hash.hexdigest().upper() != item["sha256"].upper():
+                  raise SystemExit(f"Cache part SHA256 mismatch: {name}")
+              names.append(name)
+          if total != int(m["archive_size"]) or full.hexdigest().upper() != m["archive_sha256"].upper():
+              raise SystemExit("Shader-cache archive size or SHA256 mismatch")
+          list_path.write_text("\n".join(names) + "\n")
+          print("SHADER_CACHE_ARCHIVE_VERIFIED")
+          print("SOURCE_COMMIT=" + m["source_commit"])
+          print("SHADER_CACHE_ARCHIVE_BYTES=" + str(total))
+          PY
+          CACHE_COMMIT="$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["source_commit"])' "$CACHE_DIR/kws-shader-cache-manifest.json")"
+          echo "CACHE_SOURCE_COMMIT=$CACHE_COMMIT" >> "$GITHUB_ENV"
+          while IFS= read -r part; do cat "$CACHE_DIR/$part"; done < "$RUNNER_TEMP/kws-cache-parts.txt" \
+            | zstd -d -c | tar -xpf - -C "$WORK_DIR"
+          test -d "$WORK_DIR/shader/ios"
+          test -d "$WORK_DIR/shader/cache"
+          test "$(find "$WORK_DIR/shader/cache" -maxdepth 1 -type f -name 'b-*.img' | wc -l | tr -d ' ')" -eq 1
+          test "$(find "$WORK_DIR/shader/ios" -maxdepth 1 -type f -name 'b-*.img' | wc -l | tr -d ' ')" -eq 1
+          test "$(find "$WORK_DIR/shader/ios" -maxdepth 1 -type f -name 'b-*.key' | wc -l | tr -d ' ')" -eq 1
+          mkdir -p "$WORK_DIR/profile"
+          rm -rf "$CACHE_DIR" "$RUNNER_TEMP/kws-cache-parts.txt"
+          echo "SHADER_CACHE_RESTORED"
+          du -sh "$WORK_DIR/shader" "$WORK_DIR/profile"
+          df -h /System/Volumes/Data
+
+      - name: Download official Kid with Sword Remake L
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --single-branch --branch L \
+            https://github.com/cheemu21/kid-with-sword-remake.git "$SOURCE_DIR"
+          ACTUAL_COMMIT="$(git -C "$SOURCE_DIR" rev-parse HEAD)"
+          echo "CACHE_SOURCE_COMMIT=$CACHE_SOURCE_COMMIT"
+          echo "CURRENT_SOURCE_COMMIT=$ACTUAL_COMMIT"
+          if [ "$ACTUAL_COMMIT" != "$CACHE_SOURCE_COMMIT" ]; then
+            echo "ERROR: branch L changed between stages; shader cache cannot safely be reused."
+            exit 1
+          fi
+          grep -q '^## Latest: L10.5$' "$SOURCE_DIR/README.md"
+          test -f "$SOURCE_DIR/dm/games/0400486024DEC000/game.tsv"
+          echo "SAME_OFFICIAL_SOURCE_COMMIT_VERIFIED"
+
+      - name: Download private NUP parts
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.METAL_TEST_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release download "$INPUT_TAG" \
+            --repo "$PRIVATE_REPO" \
+            --pattern "oot-nup-v131072.part*" \
+            --pattern "oot-nup-v131072-manifest.json" \
+            --dir "$INPUT_DIR"
+          ls -lh "$INPUT_DIR"
+
+      - name: Reconstruct and verify NUP
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          folder = Path(os.environ["INPUT_DIR"])
+          manifest = json.loads((folder / "oot-nup-v131072-manifest.json").read_text(encoding="utf-8-sig"))
+          expected_size = int(os.environ["EXPECTED_NUP_BYTES"])
+          expected_hash = os.environ["EXPECTED_NUP_SHA256"].upper()
+          if int(manifest["total_bytes"]) != expected_size or manifest["sha256"].upper() != expected_hash:
+              raise SystemExit("NUP manifest does not match the expected original")
+          parts = manifest["parts"]
+          if len(parts) != 15:
+              raise SystemExit(f"Expected 15 NUP parts, found {len(parts)}")
+          digest = hashlib.sha256()
+          total = 0
+          output = Path(os.environ["NUP_PATH"])
+          with output.open("wb") as dst:
+              for item in parts:
+                  name = item.get("Name", item.get("name"))
+                  size = int(item.get("Size", item.get("size")))
+                  if Path(name).name != name:
+                      raise SystemExit(f"Invalid NUP part name: {name}")
+                  part_path = folder / name
+                  if not part_path.is_file() or part_path.stat().st_size != size:
+                      raise SystemExit(f"Missing or incorrect NUP part: {name}")
+                  with part_path.open("rb") as src:
+                      while block := src.read(16 * 1024 * 1024):
+                          dst.write(block)
+                          digest.update(block)
+                          total += len(block)
+                  # Remove each fragment after consuming it; avoids keeping both
+                  # all fragments and the reconstructed 23.9 GiB NUP on disk.
+                  part_path.unlink()
+          if total != expected_size or digest.hexdigest().upper() != expected_hash:
+              raise SystemExit("Reconstructed NUP size or SHA256 is incorrect")
+          print(f"NUP_RECONSTRUCTION_VERIFIED: {total} bytes")
+          PY
+          df -h /System/Volumes/Data
+
+      - name: Patch builder to free NUP after extraction and shaders
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - "$SOURCE_DIR/scripts/build_ipa_from_nsp.py" <<'PY'
+          import ast, sys
+          from pathlib import Path
+          path = Path(sys.argv[1])
+          source = path.read_text(encoding="utf-8")
+          anchor = "    if not prepare_xcode and free_gb(out_ipa.parent) < 5:"
+          if source.count(anchor) != 1:
+              raise SystemExit("Expected NUP cleanup insertion point was not found exactly once")
+          insertion = (
+              "    if nup:\n"
+              "        nup_size = nup.stat().st_size\n"
+              "        fam['nup'].close()\n"
+              "        nup.unlink()\n"
+              "        say(f'FREED_SOURCE_NUP_BEFORE_IPA: {nup_size / 2**30:.2f} GiB')\n"
+          )
+          patched = source.replace(anchor, insertion + anchor)
+          ast.parse(patched, filename=str(path))
+          # Stage 2 must reuse the already-built shader libraries. If its cache
+          # fingerprint does not match, stop instead of spending another 3.5 hours compiling.
+          guard_anchor = "    rmtree(kmac)\n    if not mac: rmtree(kf)\n"
+          guard = (
+              "    if os.environ.get('KWS_REQUIRE_SHADER_REUSE') == '1':\n"
+              "        raise BuildError('saved iOS shader cache was not reusable; refusing to recompile all shaders')\n"
+          )
+          if patched.count(guard_anchor) != 1:
+              raise SystemExit("Expected shader rebuild guard insertion point not found exactly once")
+          patched = patched.replace(guard_anchor, guard + guard_anchor)
+          ast.parse(patched, filename=str(path))
+          path.write_text(patched, encoding="utf-8")
+          print("BUILDER_NUP_CLEANUP_AND_SHADER_REUSE_GUARD_PATCH_OK")
+          PY
+
+      - name: Install Homebrew dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="/opt/homebrew/bin:/opt/homebrew/sbin:$PATH"
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          brew install xcodegen zstd glslang
+          xcodegen --version
+          zstd --version
+          glslangValidator --version
+          export DEVELOPER_DIR="/Applications/Xcode_27.2.app/Contents/Developer"
+          xcrun --find metal
+          xcrun --find metal-tt
+
+      - name: Install Python dependencies
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Install Python packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          VENV="$RUNNER_TEMP/kws-venv"
+          python -m venv "$VENV"
+          "$VENV/bin/python" -m pip install --disable-pip-version-check --no-cache-dir \
+            lz4 "capstone>=5,<6" fonttools nsz zbic zstandard \
+            'backports.zstd; python_version < "3.14"'
+          echo "KWS_PYTHON=$VENV/bin/python" >> "$GITHUB_ENV"
+
+      - name: Check second-stage disk capacity
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os, shutil
+          free = shutil.disk_usage(os.environ["WORK_DIR"]).free / 2**30
+          print(f"FREE_GIB_BEFORE_REUSING_SHADER_CACHE: {free:.2f}")
+          # The official builder requires about RomFS (24.4 GiB) + 6 GiB of headroom
+          # when it must extract the game again. Keep a small margin above that check.
+          if free < 31:
+              raise SystemExit("Less than 31 GiB free: stop before starting the expensive build")
+          PY
+          df -h /System/Volumes/Data
+
+      - name: Write official L10.5 iPhone settings
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$ENV_FILE" <<'EOF'
+          DM_UPSCALER=metalfx
+          DM_FPS_HOLD=off
+          DM_THERMAL_CAP=0
+          DM_QOS_MAP=1
+          DM_QOS_EDGES=45,59
+          DM_NVN_GPUPROF=every:600
+          DM_BOOTPROF=1
+          DM_GUEST_FILE=1
+          DM_NVN_TEX_MIP_LEVELS=2
+          DM_FRAMEGEN_SCALE=0.5
+          DM_NVN_PASS_SPLIT=0
+          DM_NVN_ANISO_MAX=4
+          EOF
+          cat "$ENV_FILE"
+
+      - name: Build final IPA and RomFS using restored shader cache
+        shell: bash
+        timeout-minutes: 250
+        run: |
+          set -euo pipefail
+          export DEVELOPER_DIR="/Applications/Xcode_27.2.app/Contents/Developer"
+          export J=2
+          export PYTHONUNBUFFERED=1
+          export KWS_REQUIRE_SHADER_REUSE=1
+          "$KWS_PYTHON" "$SOURCE_DIR/scripts/build_ipa_from_nsp.py" \
             "$NUP_PATH" \
             --title-id 0400486024DEC000 \
             --package v131072 \
@@ -315,9 +661,7 @@ jobs:
             --work-dir "$WORK_DIR" \
             --out "$OUT_DIR/ZeldaOcarinaOfTime-L10.5-G18P.ipa" \
             --progress lines
-
           echo "OFFICIAL_KWS_L10_5_BUILD_COMPLETED"
-          echo "===== DISK AFTER BUILD ====="
           df -h /System/Volumes/Data
 
       - name: Verify final IPA and game data
@@ -328,20 +672,14 @@ jobs:
           ROMFS="$WORK_DIR/extract/v131072/RomFS.img"
           test -s "$IPA"
           test -s "$ROMFS"
-          echo "===== IPA ====="
-          ls -lh "$IPA"
-          echo "===== ROMFS ====="
-          ls -lh "$ROMFS"
-
+          ls -lh "$IPA" "$ROMFS"
           "$KWS_PYTHON" - "$IPA" <<'PY'
-          import sys
-          import zipfile
-          ipa = sys.argv[1]
-          with zipfile.ZipFile(ipa) as z:
+          import sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as z:
               names = z.namelist()
           app = any(n.startswith("Payload/") and n.endswith(".app/Info.plist") for n in names)
           metal = any("/msl/" in n and n.endswith(".img") for n in names)
-          pso = [n for n in names if "/pso/" in n and n.endswith("applegpu_g18p.mtl4a")]
+          pso = [n for n in names if "/pso/" in n and n.endswith((".mtl4x", ".mtl4a"))]
           print("APP_BUNDLE:", app)
           print("IOS_METAL_LIBRARY:", metal)
           print("G18P_PIPELINE_ARCHIVE:", pso)
@@ -349,34 +687,26 @@ jobs:
               raise SystemExit("IPA validation failed")
           print("IPA_CONTENTS_VERIFIED")
           PY
-
           echo "IPA_PATH=$IPA" >> "$GITHUB_ENV"
           echo "ROMFS_PATH=$ROMFS" >> "$GITHUB_ENV"
-          echo "===== SPACE AFTER BUILD ====="
           df -h /System/Volumes/Data
-          echo "FINAL_IPA_AND_ROMFS_VERIFIED"
 
       - name: Upload IPA and RomFS to private release
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.METAL_TEST_TOKEN }}
-        timeout-minutes: 55
+        timeout-minutes: 80
         run: |
           set -euo pipefail
           if ! gh release view "$OUTPUT_TAG" --repo "$PRIVATE_REPO" >/dev/null 2>&1; then
-            gh release create "$OUTPUT_TAG" \
-              --repo "$PRIVATE_REPO" \
+            gh release create "$OUTPUT_TAG" --repo "$PRIVATE_REPO" \
               --title "Kid with Sword Remake L10.5 - iPhone G18P" \
               --notes "Private iOS build generated with Xcode 27.2. RomFS is separate and must be transferred to the installed app."
           fi
 
           "$KWS_PYTHON" - <<'PY'
-          import hashlib
-          import json
-          import os
-          import subprocess
+          import hashlib, json, os, subprocess
           from pathlib import Path
-
           repo = os.environ["PRIVATE_REPO"]
           tag = os.environ["OUTPUT_TAG"]
           ipa = Path(os.environ["IPA_PATH"])
@@ -389,68 +719,59 @@ jobs:
           def upload_file(source, prefix, manifest_name):
               source = Path(source)
               total_size = source.stat().st_size
-              full_hash = hashlib.sha256()
               parts = []
+              full_hash = hashlib.sha256()
               print(f"Preparing {source.name}: {total_size} bytes")
-
               with source.open("rb") as inp:
                   if total_size <= CHUNK:
-                      digest = hashlib.sha256()
-                      while True:
-                          block = inp.read(16 * 1024 * 1024)
-                          if not block:
-                              break
-                          digest.update(block)
-                      full_hash_value = digest.hexdigest().upper()
-                      subprocess.run(
-                          ["gh", "release", "upload", tag, str(source), "--repo", repo, "--clobber"],
-                          check=True
-                      )
-                      parts.append({"name": source.name, "size": total_size, "sha256": full_hash_value})
+                      part_hash = hashlib.sha256()
+                      while block := inp.read(16 * 1024 * 1024):
+                          part_hash.update(block)
+                          full_hash.update(block)
+                      subprocess.run(["gh", "release", "upload", tag, str(source), "--repo", repo, "--clobber"], check=True)
+                      parts.append({"name": source.name, "size": total_size, "sha256": part_hash.hexdigest().upper()})
                   else:
                       index = 0
                       while True:
-                          data = inp.read(CHUNK)
-                          if not data:
-                              break
-                          full_hash.update(data)
-                          part_hash = hashlib.sha256(data).hexdigest().upper()
                           name = f"{prefix}.part{index:03d}"
                           part_path = temp / name
-                          part_path.write_bytes(data)
-                          print(f"Uploading {name}: {len(data)} bytes")
-                          subprocess.run(
-                              ["gh", "release", "upload", tag, str(part_path), "--repo", repo, "--clobber"],
-                              check=True
-                          )
+                          part_size = 0
+                          part_hash = hashlib.sha256()
+                          with part_path.open("wb") as dst:
+                              while part_size < CHUNK:
+                                  block = inp.read(min(64 * 1024 * 1024, CHUNK - part_size))
+                                  if not block:
+                                      break
+                                  dst.write(block)
+                                  part_size += len(block)
+                                  part_hash.update(block)
+                                  full_hash.update(block)
+                          if part_size == 0:
+                              part_path.unlink(missing_ok=True)
+                              break
+                          subprocess.run(["gh", "release", "upload", tag, str(part_path), "--repo", repo, "--clobber"], check=True)
+                          parts.append({"name": name, "size": part_size, "sha256": part_hash.hexdigest().upper()})
                           part_path.unlink()
-                          parts.append({"name": name, "size": len(data), "sha256": part_hash})
+                          print(f"Uploaded {name}: {part_size} bytes")
                           index += 1
-                      full_hash_value = full_hash.hexdigest().upper()
-
               manifest = {
                   "original_name": source.name,
                   "total_bytes": total_size,
-                  "sha256": full_hash_value,
+                  "sha256": full_hash.hexdigest().upper(),
                   "chunk_size_bytes": CHUNK,
-                  "parts": parts
+                  "parts": parts,
               }
               manifest_path = out / manifest_name
               manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-              subprocess.run(
-                  ["gh", "release", "upload", tag, str(manifest_path), "--repo", repo, "--clobber"],
-                  check=True
-              )
+              subprocess.run(["gh", "release", "upload", tag, str(manifest_path), "--repo", repo, "--clobber"], check=True)
               print(f"UPLOAD_COMPLETE: {source.name}")
-              print(f"SHA256: {full_hash_value}")
+              print(f"SHA256: {manifest['sha256']}")
               print(f"PARTS: {len(parts)}")
 
           upload_file(ipa, "kws-l10.5-g18p-ipa", "kws-l10.5-g18p-ipa-manifest.json")
           upload_file(romfs, "kws-l10.5-romfs-v131072", "kws-l10.5-romfs-v131072-manifest.json")
           print("PRIVATE_IPA_AND_ROMFS_UPLOAD_SUCCESS")
           PY
-
-          echo "===== PRIVATE OUTPUT RELEASE ====="
           gh release view "$OUTPUT_TAG" --repo "$PRIVATE_REPO"
 
       - name: Show disk usage on failure
@@ -460,13 +781,13 @@ jobs:
           echo "===== DISK AFTER FAILURE ====="
           df -h /System/Volumes/Data
           echo "===== WORK DIRECTORY ====="
-          du -hd 2 "$RUNNER_TEMP/kws-work" 2>/dev/null | sort -h | tail -30 || true
+          du -hd 2 "$WORK_DIR" 2>/dev/null | sort -h | tail -40 || true
 
       - name: Upload build logs if the job fails
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: kws-l10.5-build-logs
+          name: kws-l10.5-final-build-logs
           path: |
             ${{ runner.temp }}/kws-work/logs/
           if-no-files-found: ignore
