@@ -1,4 +1,5 @@
 name: KWS L10.5 iOS Build - Two Stages
+# Two jobs: shader preparation/cache upload, then cache reuse and the final iOS G18P IPA.
 
 on:
   workflow_dispatch:
@@ -270,20 +271,21 @@ jobs:
           CACHE_DIR="$RUNNER_TEMP/kws-cache-upload"
           mkdir -p "$CACHE_DIR"
           test -d "$WORK_DIR/profile"
-          shopt -s nullglob
-          MAC_IMAGES=("$WORK_DIR"/shader/cache/b-*.img)
-          IOS_IMAGES=("$WORK_DIR"/shader/ios/b-*.img)
-          IOS_KEYS=("$WORK_DIR"/shader/ios/b-*.key)
-          MAC_KEYS=("$WORK_DIR"/shader/mac-b-*.key)
-          if [ "${#MAC_IMAGES[@]}" -ne 1 ] || [ "${#IOS_IMAGES[@]}" -ne 1 ] || [ "${#IOS_KEYS[@]}" -ne 1 ]; then
+          # Avoid Bash 3.2 empty-array expansion under set -u (macOS runner default).
+          MAC_IMAGE="$(find "$WORK_DIR/shader/cache" -maxdepth 1 -type f -name 'b-*.img' -print -quit)"
+          IOS_IMAGE="$(find "$WORK_DIR/shader/ios" -maxdepth 1 -type f -name 'b-*.img' -print -quit)"
+          IOS_KEY="$(find "$WORK_DIR/shader/ios" -maxdepth 1 -type f -name 'b-*.key' -print -quit)"
+          MAC_COUNT="$(find "$WORK_DIR/shader/cache" -maxdepth 1 -type f -name 'b-*.img' | wc -l | tr -d ' ')"
+          IOS_COUNT="$(find "$WORK_DIR/shader/ios" -maxdepth 1 -type f -name 'b-*.img' | wc -l | tr -d ' ')"
+          KEY_COUNT="$(find "$WORK_DIR/shader/ios" -maxdepth 1 -type f -name 'b-*.key' | wc -l | tr -d ' ')"
+          if [ "$MAC_COUNT" -ne 1 ] || [ "$IOS_COUNT" -ne 1 ] || [ "$KEY_COUNT" -ne 1 ] || [ -z "$MAC_IMAGE" ] || [ -z "$IOS_IMAGE" ] || [ -z "$IOS_KEY" ]; then
             echo "Expected exactly one completed Mac image, one iOS image and one iOS key."
-            echo "Mac images: ${#MAC_IMAGES[@]} | iOS images: ${#IOS_IMAGES[@]} | iOS keys: ${#IOS_KEYS[@]}"
+            echo "Mac images: $MAC_COUNT | iOS images: $IOS_COUNT | iOS keys: $KEY_COUNT"
             find "$WORK_DIR/shader" -maxdepth 3 -type f -name 'b-*' -print | head -100 || true
             exit 1
           fi
           echo "===== MINIMAL SHADER CACHE INPUTS ====="
-          ls -lh "${MAC_IMAGES[0]}" "${IOS_IMAGES[0]}" "${IOS_KEYS[0]}"
-          if [ "${#MAC_KEYS[@]}" -gt 0 ]; then ls -lh "${MAC_KEYS[@]}"; fi
+          ls -lh "$MAC_IMAGE" "$IOS_IMAGE" "$IOS_KEY"
           du -sh "$WORK_DIR/profile"
           df -h /System/Volumes/Data
 
@@ -353,14 +355,8 @@ jobs:
           print("PRIVATE_SHADER_CACHE_SAVED", flush=True)
           PY
 
-          TAR_ITEMS=("shader/cache/${MAC_IMAGES[0]##*/}" "shader/ios/${IOS_IMAGES[0]##*/}" "shader/ios/${IOS_KEYS[0]##*/}" "profile")
-          if [ "${#MAC_KEYS[@]}" -gt 0 ]; then
-            for mac_key in "${MAC_KEYS[@]}"; do
-              TAR_ITEMS+=("shader/${mac_key##*/}")
-            done
-          else
-            echo "No optional Mac shader key found; continuing with Mac image, iOS image/key and profile."
-          fi
+          TAR_ITEMS=("shader/cache/$(basename "$MAC_IMAGE")" "shader/ios/$(basename "$IOS_IMAGE")" "shader/ios/$(basename "$IOS_KEY")" "profile")
+          # The optional Mac key is absent on this runner; package only required artifacts.
           tar -C "$WORK_DIR" -cf - "${TAR_ITEMS[@]}" \
             | zstd -1 -T0 -c \
             | "$KWS_PYTHON" "$RUNNER_TEMP/upload_shader_cache_stream.py" "$CACHE_DIR" "$PRIVATE_REPO" "$CACHE_TAG" "$SOURCE_COMMIT"
@@ -567,7 +563,7 @@ jobs:
           PY
           df -h /System/Volumes/Data
 
-      - name: Patch builder to free NUP and require shader-cache reuse
+      - name: Patch builder to free NUP, reuse shader cache and drop unused Mac image
         shell: bash
         run: |
           set -euo pipefail
@@ -599,6 +595,32 @@ jobs:
           if patched.count(guard_anchor) != 1:
             raise SystemExit("Expected shader rebuild guard insertion point not found exactly once")
           patched = patched.replace(guard_anchor, guard + guard_anchor)
+
+          # The Mac library image is needed only to validate/regenerate c1 and uniform-extent
+          # tables during build_shaders(). The iPhone IPA uses MSL_IOS, not this 6 GiB image.
+          # Remove it immediately after the complete shader stage has returned successfully.
+          post_shader_anchor = "    motion = MOTION if args.motion is None else args.motion\n"
+          if patched.count(post_shader_anchor) != 1:
+            raise SystemExit("Expected post-shader cleanup insertion point was not found exactly once")
+          mac_cleanup = (
+              "    if not mac:\n"
+              "        mac_img = sh / 'cache' / f'b-{chain_of(repo)}.img'\n"
+              "        if mac_img.is_file():\n"
+              "            mac_size = mac_img.stat().st_size\n"
+              "            mac_img.unlink()\n"
+              "            say(f'FREED_MAC_SHADER_IMAGE_AFTER_IOS_CACHE_REUSE: {mac_size / 2**30:.2f} GiB')\n"
+          )
+          patched = patched.replace(post_shader_anchor, mac_cleanup + post_shader_anchor)
+
+          # Refuse to spend the long G18P/Xcode stages unless cleanup left a real disk margin.
+          disk_anchor = "    if not prepare_xcode and free_gb(out_ipa.parent) < 5: raise BuildError(f'less than 5 GB free on the volume of {out_ipa.parent}')\n"
+          if patched.count(disk_anchor) != 1:
+            raise SystemExit("Expected pre-IPA disk check was not found exactly once")
+          disk_guard = (
+              "    if not prepare_xcode and free_gb(out_ipa.parent) < 28: "
+              "raise BuildError(f'less than 28 GiB free before G18P/Xcode/IPA work: {free_gb(out_ipa.parent):.1f} GiB')\n"
+          )
+          patched = patched.replace(disk_anchor, disk_guard)
           ast.parse(patched, filename=str(path))
           path.write_text(patched, encoding="utf-8")
           print("BUILDER_NUP_CLEANUP_AND_SHADER_REUSE_GUARD_PATCH_OK")
@@ -634,7 +656,7 @@ jobs:
             'backports.zstd; python_version < "3.14"'
           echo "KWS_PYTHON=$VENV/bin/python" >> "$GITHUB_ENV"
 
-      - name: Check second-stage disk capacity
+      - name: Check second-stage disk capacity before NUP extraction
         shell: bash
         run: |
           set -euo pipefail
