@@ -354,7 +354,13 @@ jobs:
           PY
 
           TAR_ITEMS=("shader/cache/${MAC_IMAGES[0]##*/}" "shader/ios/${IOS_IMAGES[0]##*/}" "shader/ios/${IOS_KEYS[0]##*/}" "profile")
-          for mac_key in "${MAC_KEYS[@]}"; do TAR_ITEMS+=("shader/${mac_key##*/}"); done
+          if [ "${#MAC_KEYS[@]}" -gt 0 ]; then
+            for mac_key in "${MAC_KEYS[@]}"; do
+              TAR_ITEMS+=("shader/${mac_key##*/}")
+            done
+          else
+            echo "No optional Mac shader key found; continuing with Mac image, iOS image/key and profile."
+          fi
           tar -C "$WORK_DIR" -cf - "${TAR_ITEMS[@]}" \
             | zstd -1 -T0 -c \
             | "$KWS_PYTHON" "$RUNNER_TEMP/upload_shader_cache_stream.py" "$CACHE_DIR" "$PRIVATE_REPO" "$CACHE_TAG" "$SOURCE_COMMIT"
