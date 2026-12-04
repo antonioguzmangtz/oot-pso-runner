@@ -211,7 +211,10 @@ jobs:
           EOF
           cat "$ENV_FILE"
 
-      - name: Prepare extraction and reusable shader cache (no IPA yet)
+      # Stage 1 must use --gpu none: --prepare-xcode still invokes build_ipa.sh,
+      # which otherwise compiles the G18P PSO archive here and wastes this stage's time.
+      # Stage 2 is the only stage that builds the G18P PSO archive.
+      - name: Prepare extraction and reusable shader cache (no IPA or PSO yet)
         shell: bash
         timeout-minutes: 260
         run: |
@@ -226,7 +229,7 @@ jobs:
             --platform ios \
             --romfs separate \
             --keep-extracted \
-            --gpu g18p \
+            --gpu none \
             --prepare-xcode \
             --env-file "$ENV_FILE" \
             --work-dir "$WORK_DIR" \
