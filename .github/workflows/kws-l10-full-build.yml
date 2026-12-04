@@ -128,7 +128,7 @@ jobs:
           echo "SOURCE_COMMIT=$SOURCE_COMMIT"
           echo "OFFICIAL_L10_5_SOURCE_VERIFIED"
 
-      - name: Patch builder to free NUP after extraction and shaders
+      - name: Patch builder to stop after shaders and free NUP
         shell: bash
         run: |
           set -euo pipefail
@@ -137,20 +137,38 @@ jobs:
           from pathlib import Path
           path = Path(sys.argv[1])
           source = path.read_text(encoding="utf-8")
-          anchor = "    if not prepare_xcode and free_gb(out_ipa.parent) < 5:"
-          if source.count(anchor) != 1:
-              raise SystemExit("Expected NUP cleanup insertion point was not found exactly once")
-          insertion = (
+
+          # NUP is no longer needed after the shader stage has finished.
+          stop_anchor = "    motion = MOTION if args.motion is None else args.motion\n"
+          if source.count(stop_anchor) != 1:
+            raise SystemExit("Expected post-shader insertion point was not found exactly once")
+          stop_hook = (
+              "    if os.environ.get('KWS_STOP_AFTER_IOS_SHADERS') == '1':\n"
+              "        if nup:\n"
+              "            nup_size = nup.stat().st_size\n"
+              "            fam['nup'].close()\n"
+              "            nup.unlink()\n"
+              "            say(f'FREED_SOURCE_NUP_AFTER_SHADER_PREP: {nup_size / 2**30:.2f} GiB')\n"
+              "        say('KWS_SHADER_PREPARATION_ONLY_COMPLETED')\n"
+              "        return\n"
+          )
+          patched = source.replace(stop_anchor, stop_hook + stop_anchor)
+
+          # The same patched builder is used in Stage 2: free NUP before the PSO/IPA work.
+          ipa_anchor = "    if not prepare_xcode and free_gb(out_ipa.parent) < 5:"
+          if patched.count(ipa_anchor) != 1:
+            raise SystemExit("Expected pre-IPA NUP cleanup insertion point was not found exactly once")
+          ipa_cleanup = (
               "    if nup:\n"
               "        nup_size = nup.stat().st_size\n"
               "        fam['nup'].close()\n"
               "        nup.unlink()\n"
               "        say(f'FREED_SOURCE_NUP_BEFORE_IPA: {nup_size / 2**30:.2f} GiB')\n"
           )
-          patched = source.replace(anchor, insertion + anchor)
+          patched = patched.replace(ipa_anchor, ipa_cleanup + ipa_anchor)
           ast.parse(patched, filename=str(path))
           path.write_text(patched, encoding="utf-8")
-          print("BUILDER_NUP_CLEANUP_PATCH_OK")
+          print("BUILDER_POST_SHADER_EXIT_AND_NUP_CLEANUP_PATCH_OK")
           PY
 
       - name: Install Homebrew dependencies
@@ -211,10 +229,10 @@ jobs:
           EOF
           cat "$ENV_FILE"
 
-      # Stage 1 must use --gpu none: --prepare-xcode still invokes build_ipa.sh,
-      # which otherwise compiles the G18P PSO archive here and wastes this stage's time.
-      # Stage 2 is the only stage that builds the G18P PSO archive.
-      - name: Prepare extraction and reusable shader cache (no IPA or PSO yet)
+      # Stage 1 exits inside the builder as soon as the complete iOS shader stage succeeds.
+      # It deliberately does NOT use --prepare-xcode: that invokes build_ipa.sh --prepare-xcode,
+      # the step that stalled for 260 minutes in the prior run. Stage 2 alone builds G18P PSO.
+      - name: Prepare extraction and reusable shader cache (stop after shaders)
         shell: bash
         timeout-minutes: 260
         run: |
@@ -222,6 +240,7 @@ jobs:
           export DEVELOPER_DIR="/Applications/Xcode_27.2.app/Contents/Developer"
           export J=2
           export PYTHONUNBUFFERED=1
+          export KWS_STOP_AFTER_IOS_SHADERS=1
           "$KWS_PYTHON" "$SOURCE_DIR/scripts/build_ipa_from_nsp.py" \
             "$NUP_PATH" \
             --title-id 0400486024DEC000 \
@@ -230,15 +249,15 @@ jobs:
             --romfs separate \
             --keep-extracted \
             --gpu none \
-            --prepare-xcode \
             --env-file "$ENV_FILE" \
             --work-dir "$WORK_DIR" \
             --out "$OUT_DIR/ZeldaOcarinaOfTime-L10.5-G18P.ipa" \
             --progress lines
-          echo "SHADER_PREPARATION_COMPLETED"
-          df -h /System/Volumes/Data
+          echo "SHADER_PREPARATION_COMPLETED_WITHOUT_XCODE_OR_PSO"
           test -d "$WORK_DIR/shader/ios"
           test -d "$WORK_DIR/shader/cache"
+          test -d "$WORK_DIR/profile"
+          df -h /System/Volumes/Data
 
       - name: Save minimal reusable shader libraries to private release
         shell: bash
@@ -542,7 +561,7 @@ jobs:
           PY
           df -h /System/Volumes/Data
 
-      - name: Patch builder to free NUP after extraction and shaders
+      - name: Patch builder to free NUP and require shader-cache reuse
         shell: bash
         run: |
           set -euo pipefail
@@ -551,27 +570,28 @@ jobs:
           from pathlib import Path
           path = Path(sys.argv[1])
           source = path.read_text(encoding="utf-8")
-          anchor = "    if not prepare_xcode and free_gb(out_ipa.parent) < 5:"
-          if source.count(anchor) != 1:
-              raise SystemExit("Expected NUP cleanup insertion point was not found exactly once")
-          insertion = (
+
+          # Stage 2: remove NUP only after all extraction and shader inputs are prepared.
+          ipa_anchor = "    if not prepare_xcode and free_gb(out_ipa.parent) < 5:"
+          if source.count(ipa_anchor) != 1:
+            raise SystemExit("Expected pre-IPA NUP cleanup insertion point was not found exactly once")
+          ipa_cleanup = (
               "    if nup:\n"
               "        nup_size = nup.stat().st_size\n"
               "        fam['nup'].close()\n"
               "        nup.unlink()\n"
               "        say(f'FREED_SOURCE_NUP_BEFORE_IPA: {nup_size / 2**30:.2f} GiB')\n"
           )
-          patched = source.replace(anchor, insertion + anchor)
-          ast.parse(patched, filename=str(path))
-          # Stage 2 must reuse the already-built shader libraries. If its cache
-          # fingerprint does not match, stop instead of spending another 3.5 hours compiling.
+          patched = source.replace(ipa_anchor, ipa_cleanup + ipa_anchor)
+
+          # If cache fingerprint validation fails, stop before starting a second 3.5-hour compile.
           guard_anchor = "    rmtree(kmac)\n    if not mac: rmtree(kf)\n"
           guard = (
               "    if os.environ.get('KWS_REQUIRE_SHADER_REUSE') == '1':\n"
               "        raise BuildError('saved iOS shader cache was not reusable; refusing to recompile all shaders')\n"
           )
           if patched.count(guard_anchor) != 1:
-              raise SystemExit("Expected shader rebuild guard insertion point not found exactly once")
+            raise SystemExit("Expected shader rebuild guard insertion point not found exactly once")
           patched = patched.replace(guard_anchor, guard + guard_anchor)
           ast.parse(patched, filename=str(path))
           path.write_text(patched, encoding="utf-8")
