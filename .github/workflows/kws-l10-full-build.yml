@@ -235,7 +235,6 @@ jobs:
       # the step that stalled for 260 minutes in the prior run. Stage 2 alone builds G18P PSO.
       - name: Prepare extraction and reusable shader cache (stop after shaders)
         shell: bash
-        timeout-minutes: 260
         run: |
           set -euo pipefail
           export DEVELOPER_DIR="/Applications/Xcode_27.2.app/Contents/Developer"
@@ -264,7 +263,6 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.METAL_TEST_TOKEN }}
-        timeout-minutes: 90
         run: |
           set -euo pipefail
           export PATH="/opt/homebrew/bin:/opt/homebrew/sbin:$PATH"
@@ -693,7 +691,6 @@ jobs:
 
       - name: Build final IPA and RomFS using restored shader cache
         shell: bash
-        timeout-minutes: 250
         run: |
           set -euo pipefail
           export DEVELOPER_DIR="/Applications/Xcode_27.2.app/Contents/Developer"
@@ -746,7 +743,6 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.METAL_TEST_TOKEN }}
-        timeout-minutes: 80
         run: |
           set -euo pipefail
           if ! gh release view "$OUTPUT_TAG" --repo "$PRIVATE_REPO" >/dev/null 2>&1; then
